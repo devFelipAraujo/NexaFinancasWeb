@@ -4,6 +4,7 @@ import {
   approveWish,
   createWish,
   createTransaction,
+  createFueling,
   readLiveSpreadsheet,
   readSpreadsheet,
   rejectWish,
@@ -13,6 +14,7 @@ import {
   type SpreadsheetData,
   type TransactionDraft,
   type TransactionKind,
+  type FuelingDraft,
   type WishDraft,
 } from './services/sheets'
 import { findSummaryValue } from './lib/summary'
@@ -36,8 +38,10 @@ import {
   type WishStatus,
   wishIdentity,
 } from './lib/wishChanges'
+import { formatQuantity, readFuelings, summarizeFuelings } from './lib/fuelings'
+import type { FuelingRecord } from './lib/fuelings'
 
-type Screen = 'overview' | 'transactions' | 'wishes' | 'settings'
+type Screen = 'overview' | 'transactions' | 'fuelings' | 'wishes' | 'settings'
 
 interface AppSettings {
   notificationsEnabled: boolean
@@ -406,6 +410,37 @@ export default function App() {
     }
   }
 
+  async function saveFueling(draft: FuelingDraft): Promise<boolean> {
+    setActionBusy(true)
+    setError('')
+    try {
+      const result = await createFueling(draft)
+      if (import.meta.env.DEV) {
+        console.info(`Abastecimento: linha ${result.fuelingRow}; saída: ${result.expenseRow ?? 'não confirmada'}.`)
+      }
+      writeStoredValue(LAST_WEB_LAUNCH_DAY_KEY, localDateKey())
+      await refreshAfterMutation()
+      if (result.error) {
+        setError(result.error)
+        presentNotice('Cadastro incompleto', result.error, `fueling-error:${result.fuelingRow}`, false)
+      } else {
+        presentNotice('Abastecimento registrado', 'O abastecimento e o lançamento em Saídas foram salvos.', `fueling-created:${result.fuelingRow}`, false)
+      }
+      return result.clearForm
+    } catch (cause) {
+      if (cause instanceof AuthenticationRequiredError) {
+        clearGoogleToken()
+        setAuthenticated(false)
+        setError(cause.message)
+      } else {
+        setError(cause instanceof Error ? cause.message : 'Não foi possível registrar o abastecimento.')
+      }
+      return false
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
   async function confirmApproval() {
     if (!approvalWish) return
     setActionBusy(true)
@@ -525,6 +560,9 @@ export default function App() {
             <button className={screen === 'transactions' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('transactions')}>
               <span className="nav-icon">↕</span> Lançamentos
             </button>
+            <button className={screen === 'fuelings' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('fuelings')}>
+              <span className="nav-icon">⛽</span> Abastecimentos
+            </button>
             <button className={screen === 'wishes' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('wishes')}>
               <span className="nav-icon">✳</span> Vontades
               {currentWishes.filter((wish) => wish.status === 'Pendente').length > 0 && (
@@ -569,6 +607,7 @@ export default function App() {
             )}
             {screen === 'overview' && <Dashboard data={data} wishes={currentWishes} onOpenWishes={() => navigate('wishes')} />}
             {screen === 'transactions' && <TransactionsPage data={data} busy={actionBusy} onSave={saveTransaction} />}
+            {screen === 'fuelings' && <FuelingsPage data={data} busy={actionBusy} onSave={saveFueling} />}
             {screen === 'wishes' && (
               <WishesPage
                 data={data}
@@ -890,6 +929,185 @@ function TransactionsPage({
   )
 }
 
+function FuelingsPage({
+  data,
+  busy,
+  onSave,
+}: {
+  data: SpreadsheetData
+  busy: boolean
+  onSave: (draft: FuelingDraft) => Promise<boolean>
+}) {
+  const [date, setDate] = useState(localDateKey())
+  const [odometer, setOdometer] = useState('')
+  const [liters, setLiters] = useState('')
+  const [total, setTotal] = useState('')
+  const [station, setStation] = useState('')
+  const [paymentMethod, setPaymentMethod] = useState<ExpensePayment>('Pix')
+  const [observation, setObservation] = useState('')
+  const records = useMemo(() => readFuelings(data.abastecimentos), [data.abastecimentos])
+  const metrics = useMemo(
+    () => summarizeFuelings(records, localDateKey().slice(0, 7)),
+    [records],
+  )
+  const amountValue = parseCurrency(total)
+  const odometerValue = odometer.trim() ? parseCurrency(odometer) : null
+  const litersValue = liters.trim() ? parseCurrency(liters) : null
+  const optionalFieldsInvalid =
+    (odometer.trim() !== '' && (odometerValue === null || odometerValue < 0)) ||
+    (liters.trim() !== '' && (litersValue === null || litersValue <= 0))
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (amountValue === null || amountValue <= 0 || optionalFieldsInvalid) return
+    const saved = await onSave({
+      date,
+      odometerKm: odometerValue,
+      liters: litersValue,
+      total: amountValue,
+      station: station.trim(),
+      paymentMethod,
+      observation: observation.trim(),
+    })
+    if (saved) {
+      setDate(localDateKey())
+      setOdometer('')
+      setLiters('')
+      setTotal('')
+      setStation('')
+      setPaymentMethod('Pix')
+      setObservation('')
+    }
+  }
+
+  const chartRecords = records.filter((record) => record.pricePerLiter !== null).slice(0, 8).reverse()
+
+  return (
+    <>
+      <section className="page-heading">
+        <div>
+          <p className="eyebrow">SEU CARRO, SEUS CUSTOS</p>
+          <h1>Abastecimentos</h1>
+          <p className="heading-subtitle">Acompanhe consumo e gastos, abastecimento por abastecimento.</p>
+        </div>
+      </section>
+
+      <section className="fuel-metrics-grid" aria-label="Indicadores de abastecimento">
+        <MetricCard title="Gasto este mês" value={metrics.monthlySpend} detail="Gasolina no mês atual" />
+        <FuelMetricCard title="Litros este mês" value={metrics.monthlyLiters} suffix="L" detail="Abastecimentos com litros informados" />
+        <MetricCard title="Preço médio por litro" value={metrics.averagePricePerLiter} detail="Média dos preços calculados" />
+        <FuelMetricCard title="Consumo médio" value={metrics.averageConsumption} suffix="km/L" detail="Somente registros calculados" />
+        <MetricCard title="Custo médio por km" value={metrics.averageCostPerKm} detail="Somente registros calculados" />
+        <FuelMetricCard title="Último odômetro" value={metrics.latestOdometer} suffix="km" detail="Leitura mais recente disponível" />
+      </section>
+
+      <div className="fuelings-layout">
+        <section className="panel fueling-form-panel">
+          <div className="panel-heading">
+            <div><p className="eyebrow">NOVO REGISTRO</p><h2>Cadastrar abastecimento</h2></div>
+          </div>
+          <form className="wish-form fueling-form" onSubmit={(event) => void submit(event)}>
+            <div className="form-grid">
+              <label>Data<input type="date" value={date} onChange={(event) => setDate(event.target.value)} required /></label>
+              <label>Valor total (R$)<input value={total} onChange={(event) => setTotal(event.target.value)} inputMode="decimal" required placeholder="0,00" /></label>
+            </div>
+            <div className="form-grid">
+              <label>Odômetro (km)<span className="optional-label">Opcional</span><input value={odometer} onChange={(event) => setOdometer(event.target.value)} inputMode="decimal" placeholder="Ex.: 45.230" /></label>
+              <label>Litros<span className="optional-label">Opcional</span><input value={liters} onChange={(event) => setLiters(event.target.value)} inputMode="decimal" placeholder="Ex.: 35,5" /></label>
+            </div>
+            <label>Posto<input value={station} onChange={(event) => setStation(event.target.value)} maxLength={100} placeholder="Nome do posto" /></label>
+            <label>Forma de pagamento
+              <select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value as ExpensePayment)}>
+                {paymentMethods.map((method) => <option key={method}>{method}</option>)}
+              </select>
+            </label>
+            <label>Observação<textarea value={observation} onChange={(event) => setObservation(event.target.value)} rows={2} maxLength={300} placeholder="Opcional" /></label>
+
+            {optionalFieldsInvalid && <p className="field-error" role="alert">Odômetro deve ser zero ou maior, e litros devem ser maiores que zero.</p>}
+            <div className={paymentMethod === 'Cartão de crédito' ? 'transaction-impact card-impact' : 'transaction-impact'}>
+              {paymentMethod === 'Cartão de crédito'
+                ? 'Também será registrado em Saídas como Transporte e não reduzirá o saldo enquanto não pago.'
+                : 'Também será registrado em Saídas como Transporte e descontado do saldo real no Santander.'}
+            </div>
+            <button className="primary-button form-submit" type="submit" disabled={busy || amountValue === null || amountValue <= 0 || optionalFieldsInvalid}>
+              {busy ? 'Salvando...' : 'Salvar abastecimento'}
+            </button>
+            <p className="formula-note">Preço por litro, quilômetros rodados, consumo e custo por km são calculados pela planilha.</p>
+          </form>
+        </section>
+
+        <section className="panel fueling-history-panel">
+          <div className="panel-heading">
+            <div><p className="eyebrow">HISTÓRICO</p><h2>Abastecimentos recentes</h2></div>
+            <span className="readonly-badge">{records.length} registros</span>
+          </div>
+          {chartRecords.length > 1 && <FuelPriceChart records={chartRecords} />}
+          {records.length ? (
+            <div className="fueling-table-wrap">
+              <table className="fueling-table">
+                <thead>
+                  <tr>
+                    <th>Data</th><th>Posto</th><th>Total</th><th>Litros</th><th>Preço/L</th>
+                    <th>Odômetro</th><th>Km rodados</th><th>Consumo</th><th>Custo/km</th><th>Pagamento</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {records.map((record) => (
+                    <tr key={`${record.rowNumber}-${record.date}`}>
+                      <td>{formatDate(record.date)}</td>
+                      <td>{record.station || '—'}{record.observation && <small className="fuel-observation">{record.observation}</small>}</td>
+                      <td>{formatCurrency(record.total)}</td>
+                      <td>{formatQuantity(record.liters, 'L')}</td>
+                      <td>{formatCurrency(record.pricePerLiter)}</td>
+                      <td>{formatQuantity(record.odometerKm, 'km')}</td>
+                      <td>{formatQuantity(record.kilometersDriven, 'km')}</td>
+                      <td>{formatQuantity(record.consumptionKmPerLiter, 'km/L')}</td>
+                      <td>{formatCurrency(record.costPerKm)}</td>
+                      <td>{record.paymentMethod || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : <div className="empty-state large-empty"><span aria-hidden="true">⛽</span><p>Nenhum abastecimento registrado ainda.</p></div>}
+        </section>
+      </div>
+    </>
+  )
+}
+
+function FuelMetricCard({ title, value, suffix, detail }: { title: string; value: number | null; suffix: string; detail: string }) {
+  return (
+    <article className="metric-card">
+      <div className="metric-label"><span className="metric-dot" />{title}</div>
+      <div className="metric-value">{formatQuantity(value, suffix)}</div>
+      <div className="metric-detail">{detail}</div>
+    </article>
+  )
+}
+
+function FuelPriceChart({ records }: { records: FuelingRecord[] }) {
+  const maximum = Math.max(...records.map((record) => record.pricePerLiter ?? 0))
+  return (
+    <section className="fuel-price-chart" aria-label="Preço por litro ao longo dos abastecimentos">
+      <h3>Preço por litro</h3>
+      <div className="fuel-chart-bars">
+        {records.map((record) => {
+          const price = record.pricePerLiter ?? 0
+          const height = maximum > 0 ? Math.max(8, (price / maximum) * 100) : 0
+          return (
+            <div className="fuel-chart-column" key={`${record.rowNumber}-${record.date}`} title={`${formatDate(record.date)} · ${formatCurrency(price)}/L`}>
+              <strong>{formatCurrency(price)}</strong>
+              <span className="fuel-chart-bar" style={{ height: `${height}%` }} />
+              <small>{formatDate(record.date).slice(0, 5)}</small>
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
 function WishesPage({
   data,
   wishes,
@@ -1133,6 +1351,7 @@ function mergeLiveData(current: SpreadsheetData, live: LiveSpreadsheetData): Spr
     entries: live.entries,
     expenses: live.expenses,
     wishes: live.wishes,
+    abastecimentos: live.abastecimentos,
   }
 }
 
@@ -1169,6 +1388,7 @@ function statusClass(status: WishStatus): string {
 
 function screenTitle(screen: Screen): string {
   if (screen === 'transactions') return 'Lançamentos'
+  if (screen === 'fuelings') return 'Abastecimentos'
   if (screen === 'wishes') return 'Vontades'
   if (screen === 'settings') return 'Configurações'
   return 'Visão geral'

@@ -13,6 +13,10 @@ Aplicação web React + TypeScript para acompanhar e atualizar, diretamente no n
 
 Abra **Lançamentos** e escolha a aba **Entrada** ou **Saída**. Os formulários correspondem às colunas A:G da aba selecionada e localizam a primeira linha vazia pela coluna B. A coluna H (mês automático) nunca é escrita. Entradas só aumentam o saldo real quando marcadas como recebidas; saídas só o reduzem quando marcadas como pagas. Uma saída no cartão marcada como não paga não desconta o saldo.
 
+## Abastecimentos
+
+Abra **Abastecimentos** para consultar os registros da aba de mesmo nome e cadastrar um abastecimento. A aplicação grava os dados nas colunas A:D, F:G e K, preservando as fórmulas em E, H:J, e cria o gasto correspondente em **Saídas** como Transporte. Pagamentos no cartão ficam como não pagos e não reduzem o saldo; Pix, débito, dinheiro e transferência reduzem o saldo do Santander. A lista e os indicadores usam os valores calculados pela planilha após a sincronização.
+
 ## Rodar localmente
 
 Requisitos: Node.js 20.19+ ou 22.12+ e npm.

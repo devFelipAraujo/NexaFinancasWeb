@@ -1,9 +1,10 @@
 import { SPREADSHEET_ID } from '../config'
-import { parseCurrency } from '../lib/parsing'
+import { parseCurrency, parseDate } from '../lib/parsing'
 import { normalize } from '../lib/summary'
 import { wishIdentity } from '../lib/wishChanges'
 import { findFirstEmptyRow } from '../lib/sheetRows'
 import { calculateBalanceDelta } from '../lib/accounting'
+import { buildFuelingWriteRanges, formatQuantity } from '../lib/fuelings'
 import { AuthenticationRequiredError, getAccessToken, refreshAccessToken } from './googleAuth'
 
 export type SheetRows = string[][]
@@ -14,6 +15,7 @@ export interface SpreadsheetData {
   expenses: SheetRows
   wishes: SheetRows
   months: SheetRows
+  abastecimentos: SheetRows
 }
 
 export interface LiveSpreadsheetData {
@@ -21,6 +23,7 @@ export interface LiveSpreadsheetData {
   entries: SheetRows
   expenses: SheetRows
   wishes: SheetRows
+  abastecimentos: SheetRows
 }
 
 export type TransactionKind = 'income' | 'expense'
@@ -41,6 +44,26 @@ export interface TransactionWriteResult {
   balanceError?: string
 }
 
+export interface FuelingDraft {
+  date: string
+  odometerKm: number | null
+  liters: number | null
+  total: number
+  station: string
+  paymentMethod: ExpensePayment
+  observation: string
+}
+
+export interface FuelingWriteResult {
+  fuelingRow: number
+  expenseRow: number | null
+  fuelingSaved: boolean
+  expenseSaved: boolean
+  balanceUpdated: boolean
+  clearForm: boolean
+  error?: string
+}
+
 export interface WishDraft {
   date: string
   description: string
@@ -53,24 +76,93 @@ export interface WishDraft {
 export type ExpensePayment = 'Pix' | 'Cartão de crédito' | 'Débito' | 'Dinheiro' | 'Transferência'
 
 export async function readSpreadsheet(signal?: AbortSignal): Promise<SpreadsheetData> {
-  const [summary, entries, expenses, wishes, months] = await Promise.all([
-    readRange('Resumo!A:D', signal),
-    readRange('Entradas!A:H', signal),
-    readRange('Saídas!A:H', signal),
-    readRange('Vontades!A:J', signal),
-    readRange('Meses!A:E', signal),
-  ])
-  return { summary, entries, expenses, wishes, months }
+  const [summary, entries, expenses, wishes, months, abastecimentos] = await readRanges([
+    'Resumo!A:D',
+    'Entradas!A:H',
+    'Saídas!A:H',
+    'Vontades!A:J',
+    'Meses!A:E',
+    'Abastecimentos!A:K',
+  ], signal)
+  return { summary, entries, expenses, wishes, months, abastecimentos }
 }
 
 export async function readLiveSpreadsheet(signal?: AbortSignal): Promise<LiveSpreadsheetData> {
-  const [summary, entries, expenses, wishes] = await Promise.all([
-    readRange('Resumo!A:D', signal),
-    readRange('Entradas!A:H', signal),
-    readRange('Saídas!A:H', signal),
-    readRange('Vontades!A:J', signal),
+  const [summary, entries, expenses, wishes, abastecimentos] = await readRanges([
+    'Resumo!A:D',
+    'Entradas!A:H',
+    'Saídas!A:H',
+    'Vontades!A:J',
+    'Abastecimentos!A:K',
+  ], signal)
+  return { summary, entries, expenses, wishes, abastecimentos }
+}
+
+export async function createFueling(draft: FuelingDraft): Promise<FuelingWriteResult> {
+  validateFuelingDraft(draft)
+  const [headers, firstColumn] = await readRanges([
+    'Abastecimentos!A1:K1',
+    'Abastecimentos!A2:A201',
   ])
-  return { summary, entries, expenses, wishes }
+  assertFuelingHeaders(headers[0] ?? [])
+  const fuelingRow = findFirstEmptyRow(firstColumn, 2, 201)
+  if (fuelingRow === null) {
+    throw new Error('A aba Abastecimentos está cheia: não há linha vazia entre 2 e 201.')
+  }
+
+  const fuelingUpdates = buildFuelingWriteRanges(fuelingRow, draft)
+  try {
+    await batchUpdateValues(fuelingUpdates)
+  } catch (cause) {
+    return {
+      fuelingRow,
+      expenseRow: null,
+      fuelingSaved: false,
+      expenseSaved: false,
+      balanceUpdated: false,
+      clearForm: true,
+      error: `A gravação em Abastecimentos não foi confirmada e Saídas não foi alterada. Confira a linha ${fuelingRow} antes de tentar novamente; ${safeErrorMessage(cause)}.`,
+    }
+  }
+
+  const description = draft.station.trim() ? `Gasolina — ${draft.station.trim()}` : 'Gasolina'
+  const noteDetails = [
+    'Origem: aba Abastecimentos',
+    draft.liters === null ? '' : `Litros: ${formatQuantity(draft.liters)} L`,
+    draft.odometerKm === null ? '' : `Odômetro: ${formatQuantity(draft.odometerKm)} km`,
+    draft.observation.trim(),
+  ].filter(Boolean).join(' | ')
+
+  try {
+    const expense = await createTransaction('expense', {
+      date: draft.date,
+      description,
+      category: 'Transporte',
+      amount: draft.total,
+      method: draft.paymentMethod,
+      settled: draft.paymentMethod !== 'Cartão de crédito',
+      observation: noteDetails,
+    })
+    return {
+      fuelingRow,
+      expenseRow: expense.rowNumber,
+      fuelingSaved: true,
+      expenseSaved: true,
+      balanceUpdated: expense.balanceUpdated,
+      clearForm: true,
+      error: expense.balanceError,
+    }
+  } catch (cause) {
+    return {
+      fuelingRow,
+      expenseRow: null,
+      fuelingSaved: true,
+      expenseSaved: false,
+      balanceUpdated: false,
+      clearForm: true,
+      error: `Abastecimentos foi salvo na linha ${fuelingRow}, mas Saídas não foi confirmada. Confira as duas abas antes de repetir para evitar duplicidade. ${safeErrorMessage(cause)}`,
+    }
+  }
 }
 
 export async function createTransaction(
@@ -216,7 +308,14 @@ export async function approveWish(
 }
 
 async function readRange(range: string, signal?: AbortSignal): Promise<SheetRows> {
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent(range)}`
+  const [values] = await readRanges([range], signal)
+  return values ?? []
+}
+
+async function readRanges(ranges: string[], signal?: AbortSignal): Promise<SheetRows[]> {
+  const parameters = new URLSearchParams()
+  ranges.forEach((range) => parameters.append('ranges', range))
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values:batchGet?${parameters.toString()}`
   let token = await getAccessToken()
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -245,12 +344,17 @@ async function readRange(range: string, signal?: AbortSignal): Promise<SheetRows
     if (response.status === 404) {
       throw new Error('A planilha “Finanças do Felipe” não foi encontrada. Confira o ID configurado.')
     }
+    if (response.status === 400) {
+      throw new Error('Não foi possível ler uma das abas solicitadas. Confirme se Abastecimentos e as demais abas existem.')
+    }
     if (!response.ok) {
       throw new Error(`Não foi possível ler a planilha (erro ${response.status}). Tente novamente.`)
     }
 
-    const result = (await response.json()) as { values?: unknown[][] }
-    return (result.values ?? []).map((row) => row.map((cell) => String(cell ?? '')))
+    const result = (await response.json()) as { valueRanges?: Array<{ values?: unknown[][] }> }
+    return ranges.map((_, index) =>
+      (result.valueRanges?.[index]?.values ?? []).map((row) => row.map((cell) => String(cell ?? ''))),
+    )
   }
 
   throw new Error('Não foi possível renovar a sessão do Google.')
@@ -306,4 +410,38 @@ function assertTransactionHeaders(actual: string[], expected: string[], sheetNam
   if (!matches) {
     throw new Error(`A estrutura da aba ${sheetName} não corresponde aos campos esperados. Nenhum lançamento foi gravado.`)
   }
+}
+
+function assertFuelingHeaders(actual: string[]): void {
+  const expected = [
+    'Data',
+    'Odômetro (km)',
+    'Litros',
+    'Valor total (R$)',
+    'Preço por litro (auto)',
+    'Posto',
+    'Forma de pagamento',
+    'Km rodados (auto)',
+    'Consumo km/L (auto)',
+    'Custo por km (auto)',
+    'Observação',
+  ]
+  if (!expected.every((header, index) => normalize(actual[index] ?? '') === normalize(header))) {
+    throw new Error('A estrutura da aba Abastecimentos não corresponde aos campos esperados. Nenhum dado foi gravado.')
+  }
+}
+
+function validateFuelingDraft(draft: FuelingDraft): void {
+  if (!draft.date || !parseDate(draft.date)) throw new Error('Informe uma data válida para o abastecimento.')
+  if (!Number.isFinite(draft.total) || draft.total <= 0) throw new Error('O valor total deve ser maior que zero.')
+  if (draft.odometerKm !== null && (!Number.isFinite(draft.odometerKm) || draft.odometerKm < 0)) {
+    throw new Error('O odômetro deve ser um valor igual ou maior que zero.')
+  }
+  if (draft.liters !== null && (!Number.isFinite(draft.liters) || draft.liters <= 0)) {
+    throw new Error('Os litros devem ser maiores que zero.')
+  }
+}
+
+function safeErrorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : 'erro não identificado'
 }
