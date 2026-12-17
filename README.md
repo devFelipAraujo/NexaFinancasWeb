@@ -1,6 +1,13 @@
 # NexaFinanças Web
 
-Aplicação web React + TypeScript para acompanhar, diretamente no navegador, os dados da planilha Google “Finanças do Felipe”. Esta primeira etapa implementa login Google e leitura do dashboard; não grava dados na planilha.
+Aplicação web React + TypeScript para acompanhar e atualizar, diretamente no navegador, os dados da planilha Google “Finanças do Felipe”. O Google Sheets continua sendo a fonte única de verdade; a aplicação não possui backend nem banco de dados.
+
+## Vontades, alertas e sincronização
+
+- A aba Resumo, as vontades e os gastos de cartão em aberto são atualizados automaticamente enquanto a página está visível. O intervalo padrão é 30 segundos (configurável, mínimo de 15); atualizar manualmente, voltar à aba ou navegar pelo app também força uma leitura.
+- Vontades novas são gravadas na primeira linha vazia entre 2 e 101, nunca com `append`. As colunas de fórmula G/H são preservadas. Ao aprovar, a vontade migra para Saídas; pagamento no cartão fica como não pago, enquanto pagamento à vista reduz o saldo do Santander.
+- Notificações do navegador são opcionais. Sem permissão, os alertas aparecem dentro da página. Notificações web funcionam somente com a aba aberta; para avisos com tudo fechado, use o app mobile.
+- Preferências e marcadores de deduplicação são locais ao navegador. O token Google fica somente em memória; dados financeiros não são gravados no `localStorage`.
 
 ## Rodar localmente
 
@@ -26,12 +33,12 @@ O acesso usa Google Identity Services e chamadas diretas do navegador para a She
 
 ## GitHub Pages
 
-O workflow de deploy e o caminho base do Vite serão configurados na fase de acabamento. Para preparar o repositório:
+O caminho base do Vite está configurado em `vite.config.ts` como `/NexaFinancasWeb/`, correspondente ao repositório atual. Se o nome do repositório mudar, ajuste esse valor. O workflow de deploy automático ainda deve ser configurado na fase de acabamento. Para preparar o repositório:
 
 1. Crie um repositório público no GitHub com o nome desejado e envie os arquivos desta aplicação para a branch principal (`main`).
 2. Na configuração do cliente OAuth, adicione também a origem `https://SEU-USUARIO.github.io` (sem o nome do repositório no final).
 3. Quando o workflow de deploy for incluído, abra **Settings → Pages** no GitHub e selecione **GitHub Actions** como fonte de publicação.
-4. A URL do site será `https://SEU-USUARIO.github.io/NOME-DO-REPOSITORIO/`. Antes de publicar, o caminho `/NOME-DO-REPOSITORIO/` deve ser configurado em `vite.config.ts`.
+4. A URL do site será `https://SEU-USUARIO.github.io/NOME-DO-REPOSITORIO/`.
 
 ## Testes e build
 

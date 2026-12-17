@@ -1,8 +1,48 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { AuthenticationRequiredError, clearGoogleToken, signInWithGoogle } from './services/googleAuth'
-import { readSpreadsheet, type SheetRows, type SpreadsheetData } from './services/sheets'
+import {
+  approveWish,
+  createWish,
+  readLiveSpreadsheet,
+  readSpreadsheet,
+  rejectWish,
+  type ExpensePayment,
+  type LiveSpreadsheetData,
+  type SheetRows,
+  type SpreadsheetData,
+  type WishDraft,
+} from './services/sheets'
 import { findSummaryValue } from './lib/summary'
-import { formatCurrency, formatDate, formatMonth, parseCurrency } from './lib/parsing'
+import { formatCurrency, formatDate, formatMonth, parseCurrency, parseDate } from './lib/parsing'
+import {
+  ALERTA_LIVRE_REARMAR,
+  ALERTA_LIVRE_MINIMO,
+  claimNotification,
+  fortalezaHour,
+  localDateKey,
+  notify,
+  readStoredBoolean,
+  writeStoredValue,
+  type AppNotice,
+} from './lib/notifications'
+import {
+  evaluateLowBalance,
+  readWishes,
+  WishChangeDetector,
+  type TrackedWish,
+  type WishStatus,
+  wishIdentity,
+} from './lib/wishChanges'
+
+type Screen = 'overview' | 'wishes' | 'settings'
+
+interface AppSettings {
+  notificationsEnabled: boolean
+  dailyRhythmEnabled: boolean
+  endOfDayReminderEnabled: boolean
+  lowBalanceLimit: number
+  pollingSeconds: number
+}
 
 interface Transaction {
   date: string
@@ -11,16 +51,28 @@ interface Transaction {
   amount: number | null
 }
 
-interface Wish {
-  date: string
-  description: string
-  amount: number | null
-  location: string
-  category: string
-  freeAfter: string
-  verdict: string
-}
+interface Wish extends TrackedWish {}
 
+const SETTINGS_KEY = 'nexa:settings'
+const LOW_BALANCE_ARMED_KEY = 'nexa:low-balance-armed'
+const RHYTHM_NOTICE_DAY_KEY = 'nexa:rhythm-notice-day'
+const CARD_NOTICE_DAY_KEY = 'nexa:card-notice-day'
+const END_REMINDER_DAY_KEY = 'nexa:end-reminder-day'
+const LAST_WEB_LAUNCH_DAY_KEY = 'nexa:last-web-launch-day'
+const wishCategories = [
+  'Renda',
+  'Alimentação',
+  'Compras',
+  'Transporte',
+  'Lazer',
+  'Educação',
+  'Família',
+  'Cuidados pessoais',
+  'Parcelas',
+  'Cartão',
+  'Outros',
+]
+const paymentMethods: ExpensePayment[] = ['Pix', 'Cartão de crédito', 'Débito', 'Dinheiro', 'Transferência']
 const summaryLabels = {
   month: 'Mês escolhido',
   income: 'Entradas no mês',
@@ -34,6 +86,14 @@ const summaryLabels = {
   dailyPace: 'Ritmo do livre por dia',
 } as const
 
+const initialSettings: AppSettings = {
+  notificationsEnabled: false,
+  dailyRhythmEnabled: true,
+  endOfDayReminderEnabled: false,
+  lowBalanceLimit: ALERTA_LIVRE_MINIMO,
+  pollingSeconds: 30,
+}
+
 export default function App() {
   const [authenticated, setAuthenticated] = useState(false)
   const [connecting, setConnecting] = useState(false)
@@ -41,42 +101,331 @@ export default function App() {
   const [error, setError] = useState('')
   const [data, setData] = useState<SpreadsheetData | null>(null)
   const [lastSynced, setLastSynced] = useState<Date | null>(null)
+  const [settings, setSettings] = useState<AppSettings>(loadSettings)
+  const [screen, setScreen] = useState<Screen>('overview')
+  const [notices, setNotices] = useState<Array<AppNotice & { id: number }>>([])
+  const [actionBusy, setActionBusy] = useState(false)
+  const [approvalWish, setApprovalWish] = useState<Wish | null>(null)
+  const [paymentMethod, setPaymentMethod] = useState<ExpensePayment>('Pix')
+  const dataRef = useRef<SpreadsheetData | null>(null)
+  const inFlightRef = useRef<Promise<void> | null>(null)
+  const detectorRef = useRef(new WishChangeDetector())
+  const previousFreeRef = useRef<number | null>(null)
+  const previousMetricsRef = useRef<Record<string, number | null> | null>(null)
+  const changedMetricNamesRef = useRef<string[]>([])
+  const createdWishIdentitiesRef = useRef(new Set<string>())
+  const noticeIdRef = useRef(0)
+  const settingsRef = useRef(settings)
 
-  const refresh = useCallback(async () => {
+  useEffect(() => {
+    settingsRef.current = settings
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
+    } catch (cause) {
+      if (import.meta.env.DEV) console.warn('Não foi possível salvar as configurações locais.', cause)
+    }
+  }, [settings])
+
+  const presentNotice = useCallback((title: string, body: string, key: string, browserNotification = true) => {
+    const notice = { title, body, key, id: ++noticeIdRef.current }
+    setNotices((current) => [...current.slice(-2), notice])
+    window.setTimeout(() => {
+      setNotices((current) => current.filter((item) => item.id !== notice.id))
+    }, 9000)
+    if (browserNotification && settingsRef.current.notificationsEnabled) notify(title, body)
+  }, [])
+
+  const refresh = useCallback((): Promise<void> => {
+    if (!authenticated) return Promise.resolve()
+    if (inFlightRef.current) return inFlightRef.current
+
     setLoading(true)
     setError('')
-    try {
-      const nextData = await readSpreadsheet()
-      setData(nextData)
-      setLastSynced(new Date())
-    } catch (cause) {
-      if (cause instanceof AuthenticationRequiredError) {
-        clearGoogleToken()
-        setAuthenticated(false)
-        setError(cause.message)
-      } else {
-        setError(cause instanceof Error ? cause.message : 'Ocorreu um erro ao ler a planilha.')
+    const request = (async () => {
+      try {
+        let nextData: SpreadsheetData
+        if (dataRef.current) {
+          const live = await readLiveSpreadsheet()
+          nextData = mergeLiveData(dataRef.current, live)
+        } else {
+          nextData = await readSpreadsheet()
+        }
+        dataRef.current = nextData
+        setData(nextData)
+        setLastSynced(new Date())
+      } catch (cause) {
+        if (cause instanceof AuthenticationRequiredError) {
+          clearGoogleToken()
+          detectorRef.current.reset()
+          previousFreeRef.current = null
+          previousMetricsRef.current = null
+          dataRef.current = null
+          setData(null)
+          setAuthenticated(false)
+          setError(cause.message)
+        } else {
+          setError(cause instanceof Error ? cause.message : 'Ocorreu um erro ao ler a planilha.')
+        }
+      } finally {
+        setLoading(false)
+        inFlightRef.current = null
       }
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+    })()
+    inFlightRef.current = request
+    return request
+  }, [authenticated])
+
+  async function refreshAfterMutation() {
+    const activeRead = inFlightRef.current
+    if (activeRead) await activeRead
+    await refresh()
+  }
 
   useEffect(() => {
     if (authenticated) void refresh()
   }, [authenticated, refresh])
+
+  useEffect(() => {
+    if (!authenticated) return
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refresh()
+    }, Math.max(15, settings.pollingSeconds) * 1000)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void refresh()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('focus', onVisible)
+    return () => {
+      window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('focus', onVisible)
+    }
+  }, [authenticated, refresh, settings.pollingSeconds])
+
+  useEffect(() => {
+    const openWishes = () => setScreen('wishes')
+    window.addEventListener('nexa:open-wishes', openWishes)
+    return () => window.removeEventListener('nexa:open-wishes', openWishes)
+  }, [])
+
+  useEffect(() => {
+    if (!data) return
+    const today = localDateKey()
+    const wishes = readWishes(data.wishes)
+    const changes = detectorRef.current.detect(
+      wishes,
+      createdWishIdentitiesRef.current,
+      claimNotification,
+    )
+    changes.forEach(({ kind, wish, key }) => {
+      if (kind === 'verdict') {
+        const body = wish.status === 'Aprovado'
+          ? `Aprovado: ${wish.description} — livre depois: ${formatCurrency(parseCurrency(wish.freeAfter))} (vontade ${formatCurrency(wish.amount)})`
+          : `Não aprovado: ${wish.description} (${formatCurrency(wish.amount)}) — ${wish.verdict || wish.observation || 'sem observação'}`
+        presentNotice('Veredito do Caju', body, key)
+      } else {
+        presentNotice(
+          'Nova vontade pendente',
+          `${wish.description} — ${formatCurrency(wish.amount)} · Livre depois: ${formatCurrency(parseCurrency(wish.freeAfter))}`,
+          key,
+        )
+      }
+    })
+
+    const free = getMetric(data.summary, summaryLabels.freeBalance)
+    const reserve = getMetric(data.summary, summaryLabels.reserve)
+    const pace = getMetric(data.summary, summaryLabels.dailyPace)
+    const currentMetrics: Record<string, number | null> = {
+      livre: free,
+      reserva: reserve,
+      sobra: getMetric(data.summary, summaryLabels.realSurplus),
+      ritmo: pace,
+      vontadesPendentes: wishes.filter((wish) => wish.status === 'Pendente').length,
+    }
+    if (previousMetricsRef.current) {
+      changedMetricNamesRef.current = Object.keys(currentMetrics).filter((key) =>
+        previousMetricsRef.current?.[key] !== currentMetrics[key],
+      )
+    }
+    previousMetricsRef.current = currentMetrics
+    const armed = readStoredBoolean(LOW_BALANCE_ARMED_KEY, true)
+    const lowBalance = evaluateLowBalance(
+      previousFreeRef.current,
+      free,
+      armed,
+      settings.lowBalanceLimit,
+      ALERTA_LIVRE_REARMAR,
+    )
+    writeStoredValue(LOW_BALANCE_ARMED_KEY, String(lowBalance.armed))
+    if (lowBalance.crossedBelow && free !== null) {
+      const body = free < 0
+        ? `Livre negativo em ${formatCurrency(free)} — isso indica que mexeu na reserva. Ritmo de ${formatCurrency(pace)}/dia. Reserva de ${formatCurrency(reserve)}.`
+        : `Livre em ${formatCurrency(free)} — ritmo de ${formatCurrency(pace)}/dia até o fim do mês. Reserva de ${formatCurrency(reserve)} intacta.`
+      presentNotice('Livre apertando', body, `low-balance:${today}`)
+    }
+    previousFreeRef.current = free
+
+    if (settings.dailyRhythmEnabled && pace !== null && localStorageValue(RHYTHM_NOTICE_DAY_KEY) !== today) {
+      writeStoredValue(RHYTHM_NOTICE_DAY_KEY, today)
+      presentNotice(
+        'Ritmo de hoje',
+        `Hoje tu pode gastar até ${formatCurrency(pace)} sem mexer na reserva. Livre atual: ${formatCurrency(free)}.`,
+        `daily-rhythm:${today}`,
+      )
+    }
+
+    const cardTotal = getUnpaidCardTotal(data)
+    if (cardTotal > 0 && localStorageValue(CARD_NOTICE_DAY_KEY) !== today) {
+      writeStoredValue(CARD_NOTICE_DAY_KEY, today)
+      presentNotice(
+        'Fatura do cartão',
+        `Existe ${formatCurrency(cardTotal)} em gastos/fatura do cartão ainda não pagos.`,
+        `card-bill:${today}`,
+      )
+    }
+
+    const hour = fortalezaHour()
+    if (
+      settings.endOfDayReminderEnabled &&
+      hour >= 20 &&
+      localStorageValue(LAST_WEB_LAUNCH_DAY_KEY) !== today &&
+      localStorageValue(END_REMINDER_DAY_KEY) !== today
+    ) {
+      writeStoredValue(END_REMINDER_DAY_KEY, today)
+      presentNotice(
+        'Lançou tudo hoje?',
+        'Se gastou algo hoje, lança rapidinho pra manter o livre certo.',
+        `end-reminder:${today}`,
+      )
+    }
+  }, [data, presentNotice, settings.dailyRhythmEnabled, settings.endOfDayReminderEnabled, settings.lowBalanceLimit])
 
   async function handleSignIn() {
     setConnecting(true)
     setError('')
     try {
       await signInWithGoogle()
+      detectorRef.current.reset()
+      previousFreeRef.current = null
+      previousMetricsRef.current = null
+      dataRef.current = null
+      setData(null)
       setAuthenticated(true)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Não foi possível entrar com o Google.')
     } finally {
       setConnecting(false)
     }
+  }
+
+  async function enableNotifications() {
+    if (!('Notification' in window)) {
+      presentNotice('Notificações indisponíveis', 'Este navegador não oferece notificações. Os avisos continuarão aparecendo nesta página.', 'permission-unavailable', false)
+      return
+    }
+    if (Notification.permission === 'denied') {
+      presentNotice('Permissão bloqueada', 'Ative as notificações nas configurações do navegador para receber avisos fora da página.', 'permission-denied', false)
+      return
+    }
+    let permission: NotificationPermission
+    try {
+      permission = Notification.permission === 'granted'
+        ? 'granted'
+        : await Notification.requestPermission()
+    } catch {
+      setSettings((current) => ({ ...current, notificationsEnabled: false }))
+      presentNotice('Avisos nesta página', 'Não foi possível solicitar permissão. Os avisos continuarão nesta página.', 'permission-request-failed', false)
+      return
+    }
+    if (permission === 'granted') {
+      setSettings((current) => ({ ...current, notificationsEnabled: true }))
+      presentNotice('Notificações ativadas', 'Os avisos também poderão aparecer enquanto a NexaFinanças estiver aberta.', 'permission-granted', false)
+    } else {
+      setSettings((current) => ({ ...current, notificationsEnabled: false }))
+      presentNotice('Avisos nesta página', 'Sem permissão do navegador, os avisos aparecem somente aqui na NexaFinanças.', 'permission-not-granted', false)
+    }
+  }
+
+  async function saveNewWish(draft: WishDraft) {
+    setActionBusy(true)
+    setError('')
+    try {
+      const identity = wishIdentity([draft.date, draft.description, String(draft.amount), draft.location, draft.category])
+      createdWishIdentitiesRef.current.add(identity)
+      const rowNumber = await createWish(draft)
+      if (import.meta.env.DEV) console.info(`Vontade gravada na linha ${rowNumber}.`)
+      presentNotice('Vontade cadastrada', 'Sua vontade foi salva na planilha para você acompanhar.', `wish-created:${identity}`, false)
+      await refreshAfterMutation()
+    } catch (cause) {
+      if (cause instanceof AuthenticationRequiredError) {
+        clearGoogleToken()
+        setAuthenticated(false)
+        setError(cause.message)
+      } else {
+        setError(cause instanceof Error ? cause.message : 'Não foi possível cadastrar a vontade.')
+      }
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function confirmApproval() {
+    if (!approvalWish) return
+    setActionBusy(true)
+    setError('')
+    try {
+      const expenseRow = await approveWish(approvalWish.rowNumber, approvalWish.identity, paymentMethod)
+      if (import.meta.env.DEV) console.info(`Vontade aprovada e migrada para Saídas na linha ${expenseRow}.`)
+      setApprovalWish(null)
+      writeStoredValue(LAST_WEB_LAUNCH_DAY_KEY, localDateKey())
+      presentNotice('Vontade aprovada', 'A vontade foi aprovada e migrada para Saídas.', `wish-approved:${approvalWish.identity}`, false)
+      await refreshAfterMutation()
+    } catch (cause) {
+      if (cause instanceof AuthenticationRequiredError) {
+        clearGoogleToken()
+        setAuthenticated(false)
+        setError(cause.message)
+      } else {
+        setError(cause instanceof Error ? cause.message : 'Não foi possível aprovar a vontade.')
+      }
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function markNotApproved(wish: Wish) {
+    setActionBusy(true)
+    setError('')
+    try {
+      await rejectWish(wish.rowNumber, wish.identity)
+      await refreshAfterMutation()
+    } catch (cause) {
+      if (cause instanceof AuthenticationRequiredError) {
+        clearGoogleToken()
+        setAuthenticated(false)
+        setError(cause.message)
+      } else {
+        setError(cause instanceof Error ? cause.message : 'Não foi possível atualizar o veredito.')
+      }
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  function navigate(next: Screen) {
+    setScreen(next)
+    void refresh()
+  }
+
+  function signOut() {
+    clearGoogleToken()
+    detectorRef.current.reset()
+    previousFreeRef.current = null
+    previousMetricsRef.current = null
+    createdWishIdentitiesRef.current.clear()
+    dataRef.current = null
+    setData(null)
+    setAuthenticated(false)
   }
 
   if (!authenticated) {
@@ -107,9 +456,7 @@ export default function App() {
     )
   }
 
-  if (loading && !data) {
-    return <LoadingScreen />
-  }
+  if (loading && !data) return <LoadingScreen />
 
   if (!data) {
     return (
@@ -118,168 +465,417 @@ export default function App() {
         <h1>Não conseguimos carregar seu painel</h1>
         <p>{error || 'Confira a conexão e tente novamente.'}</p>
         <button className="primary-button" onClick={() => void refresh()}>Tentar novamente</button>
-        <button className="text-button" onClick={() => { clearGoogleToken(); setAuthenticated(false) }}>Voltar ao login</button>
+        <button className="text-button" onClick={signOut}>Voltar ao login</button>
       </main>
     )
   }
 
+  const currentWishes = readWishes(data.wishes)
+
   return (
-    <Dashboard
-      data={data}
-      error={error}
-      lastSynced={lastSynced}
-      loading={loading}
-      onRefresh={() => void refresh()}
-      onSignOut={() => { clearGoogleToken(); setAuthenticated(false) }}
-    />
+    <>
+      <div className="app-shell">
+        <aside className="sidebar">
+          <a className="sidebar-brand" href="#" aria-label="NexaFinanças início" onClick={(event) => { event.preventDefault(); navigate('overview') }}>
+            <span className="brand-mark small" aria-hidden="true">n</span>
+            <span>Nexa<span>Finanças</span></span>
+          </a>
+          <div className="sidebar-section-label">ESPAÇO FINANCEIRO</div>
+          <nav className="side-nav" aria-label="Navegação principal">
+            <button className={screen === 'overview' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('overview')}>
+              <span className="nav-icon">◫</span> Visão geral
+            </button>
+            <button className={screen === 'wishes' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('wishes')}>
+              <span className="nav-icon">✳</span> Vontades
+              {currentWishes.filter((wish) => wish.status === 'Pendente').length > 0 && (
+                <span className="nav-count">{currentWishes.filter((wish) => wish.status === 'Pendente').length}</span>
+              )}
+            </button>
+            <button className={screen === 'settings' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('settings')}>
+              <span className="nav-icon">⚙</span> Configurações
+            </button>
+          </nav>
+          <div className="sidebar-bottom">
+            <div className="connected-badge"><span /> Planilha conectada</div>
+            <button className="signout-button" onClick={signOut}>Sair da conta</button>
+          </div>
+        </aside>
+
+        <main className="main-content">
+          <header className="topbar">
+            <div className="breadcrumbs">Seu espaço <span>/</span> {screenTitle(screen)}</div>
+            <div className="sync-controls">
+              <span className="sync-time">
+                <span className={error ? 'sync-dot sync-error-dot' : 'sync-dot'} />
+                {error
+                  ? 'Falha ao sincronizar'
+                  : lastSynced
+                    ? `Atualizado às ${lastSynced.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`
+                    : 'Aguardando sincronização'}
+              </span>
+              <button className="refresh-button" onClick={() => void refresh()} disabled={loading}>
+                <span className={loading ? 'refresh-icon spinning' : 'refresh-icon'} aria-hidden="true">↻</span>
+                {loading ? 'Atualizando' : 'Atualizar planilha'}
+              </button>
+            </div>
+          </header>
+
+          <div className="content-wrap">
+            {error && (
+              <div className="alert inline-alert" role="alert">
+                <span>{error}</span>
+                <button onClick={() => void refresh()}>Tentar novamente</button>
+              </div>
+            )}
+            {screen === 'overview' && <Dashboard data={data} wishes={currentWishes} onOpenWishes={() => navigate('wishes')} />}
+            {screen === 'wishes' && (
+              <WishesPage
+                data={data}
+                wishes={currentWishes}
+                busy={actionBusy}
+                onCreate={saveNewWish}
+                onApprove={(wish) => { setApprovalWish(wish); setPaymentMethod('Pix') }}
+                onReject={(wish) => void markNotApproved(wish)}
+              />
+            )}
+            {screen === 'settings' && (
+              <SettingsPage
+                settings={settings}
+                permission={'Notification' in window ? Notification.permission : 'unsupported'}
+                onChange={setSettings}
+                onToggleNotifications={() => {
+                  if (settings.notificationsEnabled) setSettings((current) => ({ ...current, notificationsEnabled: false }))
+                  else void enableNotifications()
+                }}
+              />
+            )}
+            <footer className="dashboard-footer">
+              <span>Os dados são lidos e gravados diretamente na planilha “Finanças do Felipe”.</span>
+              <span>Notificações web funcionam somente com a aba aberta.</span>
+            </footer>
+          </div>
+        </main>
+      </div>
+
+      <div className="toast-stack" aria-live="polite" aria-relevant="additions">
+        {notices.map((notice) => (
+          <aside className="app-toast" key={notice.id} role="status">
+            <span className="toast-mark" aria-hidden="true">✳</span>
+            <div><strong>{notice.title}</strong><p>{notice.body}</p></div>
+            <button aria-label="Fechar aviso" onClick={() => setNotices((current) => current.filter((item) => item.id !== notice.id))}>×</button>
+          </aside>
+        ))}
+      </div>
+
+      {approvalWish && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setApprovalWish(null) }}>
+          <section className="approval-modal" role="dialog" aria-modal="true" aria-labelledby="approval-title">
+            <p className="eyebrow">CONFIRMAR MIGRAÇÃO</p>
+            <h2 id="approval-title">Aprovar esta vontade?</h2>
+            <p>“{approvalWish.description}” ({formatCurrency(approvalWish.amount)}) será registrada em Saídas.</p>
+            <label>
+              Forma de pagamento
+              <select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value as ExpensePayment)}>
+                {paymentMethods.map((method) => <option key={method}>{method}</option>)}
+              </select>
+            </label>
+            <p className="modal-help">
+              {paymentMethod === 'Cartão de crédito'
+                ? 'Será registrada como não paga e não reduzirá o saldo agora.'
+                : 'Será registrada como paga e descontada do saldo real no Santander.'}
+            </p>
+            <div className="modal-actions">
+              <button className="secondary-button" onClick={() => setApprovalWish(null)} disabled={actionBusy}>Cancelar</button>
+              <button className="primary-button" onClick={() => void confirmApproval()} disabled={actionBusy}>
+                {actionBusy ? 'Salvando...' : 'Aprovar e migrar'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+    </>
   )
 }
 
-function Dashboard({
-  data,
-  error,
-  lastSynced,
-  loading,
-  onRefresh,
-  onSignOut,
-}: {
-  data: SpreadsheetData
-  error: string
-  lastSynced: Date | null
-  loading: boolean
-  onRefresh: () => void
-  onSignOut: () => void
-}) {
-  const metric = (label: string) => parseCurrency(findSummaryValue(data.summary, label))
+function Dashboard({ data, wishes, onOpenWishes }: { data: SpreadsheetData; wishes: Wish[]; onOpenWishes: () => void }) {
+  const metric = (label: string) => getMetric(data.summary, label)
   const month = findSummaryValue(data.summary, summaryLabels.month)
-  const pendingWishes = useMemo(() => getPendingWishes(data.wishes), [data.wishes])
   const latestEntries = useMemo(() => getTransactions(data.entries).slice(0, 4), [data.entries])
   const latestExpenses = useMemo(() => getTransactions(data.expenses).slice(0, 4), [data.expenses])
+  const pendingWishes = wishes.filter((wish) => wish.status === 'Pendente')
+  const cardTotal = getUnpaidCardTotal(data)
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <a className="sidebar-brand" href="#" aria-label="NexaFinanças início">
-          <span className="brand-mark small" aria-hidden="true">n</span>
-          <span>Nexa<span>Finanças</span></span>
-        </a>
-        <div className="sidebar-section-label">ESPAÇO FINANCEIRO</div>
-        <div className="nav-item active"><span className="nav-icon">◫</span> Visão geral</div>
-        <div className="sidebar-bottom">
-          <div className="connected-badge"><span /> Planilha conectada</div>
-          <button className="signout-button" onClick={onSignOut}>Sair da conta</button>
+    <>
+      <section className="page-heading">
+        <div>
+          <p className="eyebrow">SEU DINHEIRO EM UM SÓ LUGAR</p>
+          <h1>Visão geral</h1>
+          <p className="heading-subtitle">Acompanhe seu mês com tranquilidade e clareza.</p>
         </div>
-      </aside>
+        <div className="month-pill">
+          <span className="calendar-icon" aria-hidden="true">▦</span>
+          <span>{formatMonth(month)}</span>
+          <span className="readonly-hint">Da planilha</span>
+        </div>
+      </section>
 
-      <main className="main-content">
-        <header className="topbar">
-          <div className="breadcrumbs">Seu espaço <span>/</span> Visão geral</div>
-          <div className="sync-controls">
-            <span className="sync-time">
-              <span className="sync-dot" />
-              {lastSynced ? `Atualizado às ${lastSynced.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}` : 'Aguardando sincronização'}
-            </span>
-            <button className="refresh-button" onClick={onRefresh} disabled={loading}>
-              <span className={loading ? 'refresh-icon spinning' : 'refresh-icon'} aria-hidden="true">↻</span>
-              {loading ? 'Atualizando' : 'Atualizar planilha'}
+      {cardTotal > 0 && (
+        <section className="card-attention" aria-label="Fatura de cartão pendente">
+          <span className="attention-icon" aria-hidden="true">!</span>
+          <div><strong>Fatura do cartão em aberto</strong><span>Gastos/fatura ainda não pagos; o livre só muda quando a fatura for paga.</span></div>
+          <strong className="attention-amount">{formatCurrency(cardTotal)}</strong>
+        </section>
+      )}
+
+      <section className="metrics-grid" aria-label="Resumo financeiro">
+        <MetricCard title="Livre real" value={metric(summaryLabels.freeBalance)} prominent detail="Disponível sem mexer na reserva" />
+        <MetricCard title="Reserva intocável" value={metric(summaryLabels.reserve)} detail="Seu dinheiro protegido" />
+        <MetricCard title="Sobra real" value={metric(summaryLabels.realSurplus)} detail="Saldo menos fatura do cartão" />
+        <MetricCard title="Saldo no Santander" value={metric(summaryLabels.realBalance)} detail="Seu saldo em conta" />
+        <MetricCard title="Entradas no mês" value={metric(summaryLabels.income)} detail={formatMonth(month)} />
+        <MetricCard title="Saídas no mês" value={metric(summaryLabels.expenses)} detail={formatMonth(month)} />
+        <MetricCard title="Saldo do mês" value={metric(summaryLabels.monthlyBalance)} detail="Entradas menos saídas" />
+        <MetricCard title="Ritmo do livre por dia" value={metric(summaryLabels.dailyPace)} detail="Para acompanhar seu ritmo" />
+      </section>
+
+      <div className="dashboard-columns">
+        <section className="panel wishes-panel">
+          <div className="panel-heading">
+            <div><p className="eyebrow">ANTES DE GASTAR</p><h2>Vontades pendentes</h2></div>
+            <button className="count-badge count-button" onClick={onOpenWishes} aria-label="Abrir lista de vontades">{pendingWishes.length}</button>
+          </div>
+          {pendingWishes.length ? (
+            <div className="wish-list">
+              {pendingWishes.slice(0, 5).map((wish) => (
+                <article className="wish-row" key={wish.identity}>
+                  <div className="wish-avatar" aria-hidden="true">{wish.description.trim().charAt(0).toLocaleUpperCase('pt-BR')}</div>
+                  <div className="wish-main">
+                    <strong>{wish.description}</strong>
+                    <span>{[wish.location, wish.category].filter(Boolean).join(' · ') || 'Sem local ou categoria'}</span>
+                    {wish.verdict && <small>{wish.verdict}</small>}
+                  </div>
+                  <div className="wish-values">
+                    <strong>{formatCurrency(wish.amount)}</strong>
+                    <span>Livre depois {formatCurrency(parseCurrency(wish.freeAfter))}</span>
+                  </div>
+                </article>
+              ))}
+            </div>
+          ) : <div className="empty-state"><span aria-hidden="true">✓</span><p>Nenhuma vontade pendente por aqui.</p></div>}
+          <button className="panel-link" onClick={onOpenWishes}>Ver todas as vontades <span aria-hidden="true">→</span></button>
+        </section>
+
+        <section className="guide-panel panel">
+          <div className="guide-icon" aria-hidden="true">✳</div>
+          <p className="eyebrow">UM LEMBRETE PRA VOCÊ</p>
+          <h2>O livre é seu espaço de escolha.</h2>
+          <p>Seu dinheiro disponível sem tocar na reserva. Vá no seu ritmo — com clareza, sem culpa.</p>
+          <div className="guide-line" />
+          <span>RESERVA É INTOCÁVEL, EXCETO EM EMERGÊNCIAS</span>
+        </section>
+      </div>
+
+      <section className="panel transactions-panel">
+        <div className="panel-heading transaction-title">
+          <div><p className="eyebrow">MOVIMENTAÇÕES RECENTES</p><h2>Últimos lançamentos</h2></div>
+          <span className="readonly-badge">Planilha conectada</span>
+        </div>
+        <div className="transaction-columns">
+          <TransactionList title="Entradas" items={latestEntries} variant="income" />
+          <TransactionList title="Saídas" items={latestExpenses} variant="expense" />
+        </div>
+      </section>
+    </>
+  )
+}
+
+function WishesPage({
+  data,
+  wishes,
+  busy,
+  onCreate,
+  onApprove,
+  onReject,
+}: {
+  data: SpreadsheetData
+  wishes: Wish[]
+  busy: boolean
+  onCreate: (draft: WishDraft) => Promise<void>
+  onApprove: (wish: Wish) => void
+  onReject: (wish: Wish) => void
+}) {
+  const [date, setDate] = useState(localDateKey())
+  const [description, setDescription] = useState('')
+  const [amount, setAmount] = useState('')
+  const [location, setLocation] = useState('')
+  const [category, setCategory] = useState('Compras')
+  const [observation, setObservation] = useState('')
+  const free = getMetric(data.summary, summaryLabels.freeBalance)
+  const surplus = getMetric(data.summary, summaryLabels.realSurplus)
+  const numericAmount = parseCurrency(amount)
+  const afterFree = free !== null && numericAmount !== null ? free - numericAmount : null
+  const afterSurplus = surplus !== null && numericAmount !== null ? surplus - numericAmount : null
+  const sortedWishes = [...wishes].sort((left, right) => {
+    const order: Record<WishStatus, number> = { Pendente: 0, Aprovado: 1, 'Não aprovado': 2 }
+    return order[left.status] - order[right.status] || dateTimestamp(right.date) - dateTimestamp(left.date)
+  })
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!description.trim() || numericAmount === null || numericAmount <= 0) return
+    await onCreate({
+      date,
+      description: description.trim(),
+      amount: numericAmount,
+      location: location.trim(),
+      category,
+      observation: observation.trim(),
+    })
+    setDescription('')
+    setAmount('')
+    setLocation('')
+    setObservation('')
+  }
+
+  return (
+    <>
+      <section className="page-heading">
+        <div><p className="eyebrow">ESCOLHAS COM CLAREZA</p><h1>Vontades</h1><p className="heading-subtitle">Simule o impacto antes de decidir.</p></div>
+        <div className="month-pill"><span className="calendar-icon">✳</span><span>{wishes.filter((wish) => wish.status === 'Pendente').length} pendentes</span></div>
+      </section>
+
+      <div className="wishes-layout">
+        <section className="panel wish-form-panel">
+          <div className="panel-heading">
+            <div><p className="eyebrow">PAUSA PARA PENSAR</p><h2>Nova vontade</h2></div>
+          </div>
+          <form className="wish-form" onSubmit={(event) => void submit(event)}>
+            <label>O que você quer gastar?<input value={description} onChange={(event) => setDescription(event.target.value)} required maxLength={120} placeholder="Ex.: um jantar especial" /></label>
+            <div className="form-grid">
+              <label>Valor (R$)<input value={amount} onChange={(event) => setAmount(event.target.value)} inputMode="decimal" required placeholder="0,00" /></label>
+              <label>Data<input type="date" value={date} onChange={(event) => setDate(event.target.value)} required /></label>
+            </div>
+            <div className="form-grid">
+              <label>Local<input value={location} onChange={(event) => setLocation(event.target.value)} maxLength={100} placeholder="Onde pretende comprar?" /></label>
+              <label>Categoria<select value={category} onChange={(event) => setCategory(event.target.value)}>{wishCategories.map((item) => <option key={item}>{item}</option>)}</select></label>
+            </div>
+            <label>Observação<textarea value={observation} onChange={(event) => setObservation(event.target.value)} rows={2} maxLength={300} placeholder="Opcional" /></label>
+
+            <div className="simulator">
+              <div className="simulator-title"><span aria-hidden="true">↗</span><strong>Simulação, sem gravar</strong></div>
+              {numericAmount !== null && numericAmount > 0 ? (
+                <>
+                  <div className="simulator-values">
+                    <span>Livre depois <strong>{formatCurrency(afterFree)}</strong></span>
+                    <span>Sobra depois <strong>{formatCurrency(afterSurplus)}</strong></span>
+                  </div>
+                  <p className={afterFree !== null && afterFree < 0 ? 'reserve-warning' : 'reserve-ok'}>
+                    {afterFree !== null && afterFree < 0
+                      ? 'Este valor ultrapassa o livre e mexeria na reserva.'
+                      : 'Esta vontade não mexe na reserva.'}
+                  </p>
+                </>
+              ) : <p>Informe um valor para simular o impacto no livre e na sobra.</p>}
+            </div>
+            <button className="primary-button form-submit" type="submit" disabled={busy || !description.trim() || numericAmount === null || numericAmount <= 0}>
+              {busy ? 'Salvando...' : 'Salvar vontade'}
             </button>
+          </form>
+        </section>
+
+        <section className="panel all-wishes-panel">
+          <div className="panel-heading">
+            <div><p className="eyebrow">ACOMPANHAMENTO</p><h2>Suas vontades</h2></div>
+            <span className="readonly-badge">{wishes.length} no total</span>
           </div>
-        </header>
-
-        <div className="content-wrap">
-          <section className="page-heading">
-            <div>
-              <p className="eyebrow">SEU DINHEIRO EM UM SÓ LUGAR</p>
-              <h1>Visão geral</h1>
-              <p className="heading-subtitle">Acompanhe seu mês com tranquilidade e clareza.</p>
+          {sortedWishes.length ? (
+            <div className="full-wish-list">
+              {sortedWishes.map((wish) => (
+                <article className="full-wish-card" key={wish.identity}>
+                  <div className="full-wish-heading">
+                    <div><h3>{wish.description}</h3><span>{formatCurrency(wish.amount)}</span></div>
+                    <span className={`status-badge status-${statusClass(wish.status)}`}>{wish.status}</span>
+                  </div>
+                  <div className="full-wish-details">
+                    <span>{formatDate(wish.date)}</span>
+                    {wish.location && <span>{wish.location}</span>}
+                    {wish.category && <span>{wish.category}</span>}
+                  </div>
+                  <div className="wish-verdict-details">
+                    <span>Livre depois <strong>{formatCurrency(parseCurrency(wish.freeAfter))}</strong></span>
+                    <span>Veredito <strong>{wish.verdict || '—'}</strong></span>
+                    <span>Observação <strong>{wish.observation || '—'}</strong></span>
+                  </div>
+                  {wish.status === 'Pendente' && (
+                    <div className="wish-actions">
+                      <button className="reject-button" onClick={() => onReject(wish)} disabled={busy}>Não aprovar</button>
+                      <button className="approve-button" onClick={() => onApprove(wish)} disabled={busy}>Aprovar</button>
+                    </div>
+                  )}
+                </article>
+              ))}
             </div>
-            <div className="month-pill">
-              <span className="calendar-icon" aria-hidden="true">▦</span>
-              <span>{formatMonth(month)}</span>
-              <span className="readonly-hint">Da planilha</span>
-            </div>
-          </section>
+          ) : <div className="empty-state large-empty"><span aria-hidden="true">✳</span><p>Nenhuma vontade cadastrada.</p></div>}
+        </section>
+      </div>
+    </>
+  )
+}
 
-          {error && (
-            <div className="alert inline-alert" role="alert">
-              <span>{error}</span>
-              <button onClick={onRefresh}>Tentar novamente</button>
-            </div>
-          )}
-
-          <section className="metrics-grid" aria-label="Resumo financeiro">
-            <MetricCard title="Livre real" value={metric(summaryLabels.freeBalance)} prominent detail="Disponível sem mexer na reserva" />
-            <MetricCard title="Reserva intocável" value={metric(summaryLabels.reserve)} detail="Seu dinheiro protegido" />
-            <MetricCard title="Sobra real" value={metric(summaryLabels.realSurplus)} detail="Saldo menos fatura do cartão" />
-            <MetricCard title="Saldo no Santander" value={metric(summaryLabels.realBalance)} detail="Seu saldo em conta" />
-            <MetricCard title="Entradas no mês" value={metric(summaryLabels.income)} detail={formatMonth(month)} />
-            <MetricCard title="Saídas no mês" value={metric(summaryLabels.expenses)} detail={formatMonth(month)} />
-            <MetricCard title="Saldo do mês" value={metric(summaryLabels.monthlyBalance)} detail="Entradas menos saídas" />
-            <MetricCard title="Ritmo do livre por dia" value={metric(summaryLabels.dailyPace)} detail="Para acompanhar seu ritmo" />
-          </section>
-
-          <div className="dashboard-columns">
-            <section className="panel wishes-panel">
-              <div className="panel-heading">
-                <div>
-                  <p className="eyebrow">ANTES DE GASTAR</p>
-                  <h2>Vontades pendentes</h2>
-                </div>
-                <span className="count-badge">{pendingWishes.length}</span>
-              </div>
-              {pendingWishes.length ? (
-                <div className="wish-list">
-                  {pendingWishes.slice(0, 5).map((wish, index) => (
-                    <article className="wish-row" key={`${wish.description}-${wish.date}-${index}`}>
-                      <div className="wish-avatar" aria-hidden="true">{wish.description.trim().charAt(0).toLocaleUpperCase('pt-BR')}</div>
-                      <div className="wish-main">
-                        <strong>{wish.description}</strong>
-                        <span>{[wish.location, wish.category].filter(Boolean).join(' · ') || 'Sem local ou categoria'}</span>
-                        {wish.verdict && <small>{wish.verdict}</small>}
-                      </div>
-                      <div className="wish-values">
-                        <strong>{formatCurrency(wish.amount)}</strong>
-                        <span>Livre depois {wish.freeAfter ? formatCurrency(parseCurrency(wish.freeAfter)) : '—'}</span>
-                      </div>
-                    </article>
-                  ))}
-                </div>
-              ) : (
-                <div className="empty-state"><span aria-hidden="true">✓</span><p>Nenhuma vontade pendente por aqui.</p></div>
-              )}
-            </section>
-
-            <section className="panel guide-panel">
-              <div className="guide-icon" aria-hidden="true">✳</div>
-              <p className="eyebrow">UM LEMBRETE PRA VOCÊ</p>
-              <h2>O livre é seu espaço de escolha.</h2>
-              <p>Seu dinheiro disponível sem tocar na reserva. Vá no seu ritmo — com clareza, sem culpa.</p>
-              <div className="guide-line" />
-              <span>RESERVA É INTOCÁVEL, EXCETO EM EMERGÊNCIAS</span>
-            </section>
-          </div>
-
-          <section className="panel transactions-panel">
-            <div className="panel-heading transaction-title">
-              <div>
-                <p className="eyebrow">MOVIMENTAÇÕES RECENTES</p>
-                <h2>Últimos lançamentos</h2>
-              </div>
-              <span className="readonly-badge">Somente leitura</span>
-            </div>
-            <div className="transaction-columns">
-              <TransactionList title="Entradas" items={latestEntries} variant="income" />
-              <TransactionList title="Saídas" items={latestExpenses} variant="expense" />
-            </div>
-          </section>
-
-          <footer className="dashboard-footer">
-            <span>Os valores são lidos diretamente da planilha “Finanças do Felipe”.</span>
-            <span>Esta etapa é somente leitura.</span>
-          </footer>
+function SettingsPage({
+  settings,
+  permission,
+  onChange,
+  onToggleNotifications,
+}: {
+  settings: AppSettings
+  permission: NotificationPermission | 'unsupported'
+  onChange: (settings: AppSettings | ((current: AppSettings) => AppSettings)) => void
+  onToggleNotifications: () => void
+}) {
+  const update = (patch: Partial<AppSettings>) => onChange((current) => ({ ...current, ...patch }))
+  return (
+    <>
+      <section className="page-heading">
+        <div><p className="eyebrow">DO SEU JEITO</p><h1>Configurações</h1><p className="heading-subtitle">Escolha quais avisos quer receber.</p></div>
+      </section>
+      <section className="panel settings-panel">
+        <div className="settings-group">
+          <div className="settings-heading"><h2>Notificações do navegador</h2><p>São opcionais e só funcionam com a NexaFinanças aberta. O app mobile continua sendo sua opção para avisos com tudo fechado.</p></div>
+          <button className="secondary-button" onClick={onToggleNotifications}>
+            {settings.notificationsEnabled ? 'Desativar notificações' : 'Ativar notificações'}
+          </button>
+          {permission === 'denied' && <p className="permission-note">A permissão foi negada no navegador. Você ainda verá os avisos dentro da página.</p>}
+          {permission === 'unsupported' && <p className="permission-note">Este navegador não oferece notificações. Os avisos aparecerão dentro da página.</p>}
         </div>
-      </main>
-    </div>
+        <div className="settings-group">
+          <SettingToggle title="Aviso de ritmo do dia" description="Um aviso diário com o ritmo recomendado e o livre atual." checked={settings.dailyRhythmEnabled} onChange={(checked) => update({ dailyRhythmEnabled: checked })} />
+          <SettingToggle title="Lembrete no fim do dia" description="Depois das 20h, lembra de lançar gastos se nenhum lançamento foi feito pela web hoje." checked={settings.endOfDayReminderEnabled} onChange={(checked) => update({ endOfDayReminderEnabled: checked })} />
+        </div>
+        <div className="settings-group settings-fields">
+          <label>Limite do alerta de livre baixo
+            <span className="input-with-prefix"><span>R$</span><input type="number" min="1" step="1" value={settings.lowBalanceLimit} onChange={(event) => update({ lowBalanceLimit: Math.max(1, Number(event.target.value) || ALERTA_LIVRE_MINIMO) })} /></span>
+            <small>Alerta ao cruzar para abaixo desse valor. Rearma ao voltar a R$ {formatCurrency(ALERTA_LIVRE_REARMAR)}.</small>
+          </label>
+          <label>Intervalo de sincronização
+            <span className="input-with-suffix"><input type="number" min="15" max="3600" step="5" value={settings.pollingSeconds} onChange={(event) => update({ pollingSeconds: Math.max(15, Math.min(3600, Number(event.target.value) || 30)) })} /><span>segundos</span></span>
+            <small>Mínimo de 15 segundos para proteger a cota da Sheets API.</small>
+          </label>
+        </div>
+        <p className="settings-saved">As preferências são salvas somente neste navegador. Tokens e dados financeiros não são armazenados aqui.</p>
+      </section>
+    </>
+  )
+}
+
+function SettingToggle({ title, description, checked, onChange }: { title: string; description: string; checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className="setting-toggle">
+      <span><strong>{title}</strong><small>{description}</small></span>
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <span className="toggle-track" aria-hidden="true" />
+    </label>
   )
 }
 
@@ -300,13 +896,8 @@ function TransactionList({ title, items, variant }: { title: string; items: Tran
       {items.length ? items.map((item, index) => (
         <div className="transaction-row" key={`${item.description}-${item.date}-${index}`}>
           <div className={`transaction-icon ${variant}`}>{variant === 'income' ? '↙' : '↗'}</div>
-          <div className="transaction-info">
-            <strong>{item.description}</strong>
-            <span>{formatDate(item.date)}{item.category ? ` · ${item.category}` : ''}</span>
-          </div>
-          <strong className={variant === 'income' ? 'amount-income' : 'amount-expense'}>
-            {variant === 'income' ? '+' : '−'}{formatCurrency(item.amount)}
-          </strong>
+          <div className="transaction-info"><strong>{item.description}</strong><span>{formatDate(item.date)}{item.category ? ` · ${item.category}` : ''}</span></div>
+          <strong className={variant === 'income' ? 'amount-income' : 'amount-expense'}>{variant === 'income' ? '+' : '−'}{formatCurrency(item.amount)}</strong>
         </div>
       )) : <p className="list-empty">Nenhum lançamento encontrado.</p>}
     </div>
@@ -316,42 +907,71 @@ function TransactionList({ title, items, variant }: { title: string; items: Tran
 function getTransactions(rows: SheetRows): Transaction[] {
   return rows.slice(1)
     .filter((row) => Boolean(row[1]?.trim()))
-    .map((row) => ({
-      date: row[0] ?? '',
-      description: row[1].trim(),
-      category: row[2] ?? '',
-      amount: parseCurrency(row[3]),
-    }))
-    .sort((left, right) => (dateTimestamp(right.date) - dateTimestamp(left.date)))
-}
-
-function getPendingWishes(rows: SheetRows): Wish[] {
-  return rows.slice(1)
-    .filter((row) => Boolean(row[1]?.trim()) && Boolean(row[2]?.trim()) && row[5]?.trim().toLocaleLowerCase('pt-BR') === 'pendente')
-    .map((row) => ({
-      date: row[0] ?? '',
-      description: row[1].trim(),
-      amount: parseCurrency(row[2]),
-      location: row[3] ?? '',
-      category: row[4] ?? '',
-      freeAfter: row[6] ?? '',
-      verdict: row[7] ?? '',
-    }))
+    .map((row) => ({ date: row[0] ?? '', description: row[1].trim(), category: row[2] ?? '', amount: parseCurrency(row[3]) }))
     .sort((left, right) => dateTimestamp(right.date) - dateTimestamp(left.date))
 }
 
+function getMetric(rows: SheetRows, label: string): number | null {
+  return parseCurrency(findSummaryValue(rows, label))
+}
+
+function getUnpaidCardTotal(data: Pick<SpreadsheetData, 'summary' | 'expenses'>): number {
+  const summaryBill = Math.max(0, getMetric(data.summary, summaryLabels.creditCard) ?? 0)
+  const unpaidCardExpenses = data.expenses.slice(1).reduce((total, row) => {
+    const isUnpaid = row[5]?.trim().toLocaleLowerCase('pt-BR') === 'não' || row[5]?.trim().toLocaleLowerCase('pt-BR') === 'nao'
+    const paymentOrCategory = `${row[2] ?? ''} ${row[4] ?? ''}`.toLocaleLowerCase('pt-BR')
+    if (!isUnpaid || !paymentOrCategory.includes('cart')) return total
+    return total + Math.max(0, parseCurrency(row[3]) ?? 0)
+  }, 0)
+  return Math.max(summaryBill, unpaidCardExpenses)
+}
+
+function mergeLiveData(current: SpreadsheetData, live: LiveSpreadsheetData): SpreadsheetData {
+  return { ...current, summary: live.summary, expenses: live.expenses, wishes: live.wishes }
+}
+
+function loadSettings(): AppSettings {
+  try {
+    const value = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null') as Partial<AppSettings> | null
+    return {
+      ...initialSettings,
+      ...value,
+      lowBalanceLimit: Math.max(1, Number(value?.lowBalanceLimit) || ALERTA_LIVRE_MINIMO),
+      pollingSeconds: Math.max(15, Math.min(3600, Number(value?.pollingSeconds) || 30)),
+    }
+  } catch {
+    return initialSettings
+  }
+}
+
+function localStorageValue(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
 function dateTimestamp(value: string): number {
-  const date = new Date(value.split('/').length === 3 ? value.split('/').reverse().join('-') : value)
-  return Number.isNaN(date.getTime()) ? 0 : date.getTime()
+  return parseDate(value)?.getTime() ?? 0
+}
+
+function statusClass(status: WishStatus): string {
+  if (status === 'Pendente') return 'pending'
+  return status === 'Aprovado' ? 'approved' : 'rejected'
+}
+
+function screenTitle(screen: Screen): string {
+  if (screen === 'wishes') return 'Vontades'
+  if (screen === 'settings') return 'Configurações'
+  return 'Visão geral'
 }
 
 function LoadingScreen() {
   return (
     <main className="loading-page" role="status">
-      <div className="brand-mark" aria-hidden="true">n</div>
-      <div className="loading-spinner" />
-      <h1>Buscando seu panorama</h1>
-      <p>Estamos lendo sua planilha com segurança.</p>
+      <div className="brand-mark" aria-hidden="true">n</div><div className="loading-spinner" />
+      <h1>Buscando seu panorama</h1><p>Estamos lendo sua planilha com segurança.</p>
     </main>
   )
 }
