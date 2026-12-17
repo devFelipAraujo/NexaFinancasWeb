@@ -3,6 +3,7 @@ import { parseCurrency } from '../lib/parsing'
 import { normalize } from '../lib/summary'
 import { wishIdentity } from '../lib/wishChanges'
 import { findFirstEmptyRow } from '../lib/sheetRows'
+import { calculateBalanceDelta } from '../lib/accounting'
 import { AuthenticationRequiredError, getAccessToken, refreshAccessToken } from './googleAuth'
 
 export type SheetRows = string[][]
@@ -17,8 +18,27 @@ export interface SpreadsheetData {
 
 export interface LiveSpreadsheetData {
   summary: SheetRows
+  entries: SheetRows
   expenses: SheetRows
   wishes: SheetRows
+}
+
+export type TransactionKind = 'income' | 'expense'
+
+export interface TransactionDraft {
+  date: string
+  description: string
+  category: string
+  amount: number
+  method: string
+  settled: boolean
+  observation: string
+}
+
+export interface TransactionWriteResult {
+  rowNumber: number
+  balanceUpdated: boolean
+  balanceError?: string
 }
 
 export interface WishDraft {
@@ -44,12 +64,77 @@ export async function readSpreadsheet(signal?: AbortSignal): Promise<Spreadsheet
 }
 
 export async function readLiveSpreadsheet(signal?: AbortSignal): Promise<LiveSpreadsheetData> {
-  const [summary, expenses, wishes] = await Promise.all([
+  const [summary, entries, expenses, wishes] = await Promise.all([
     readRange('Resumo!A:D', signal),
+    readRange('Entradas!A:H', signal),
     readRange('Saídas!A:H', signal),
     readRange('Vontades!A:J', signal),
   ])
-  return { summary, expenses, wishes }
+  return { summary, entries, expenses, wishes }
+}
+
+export async function createTransaction(
+  kind: TransactionKind,
+  draft: TransactionDraft,
+): Promise<TransactionWriteResult> {
+  const sheetName = kind === 'income' ? 'Entradas' : 'Saídas'
+  const expectedHeaders = kind === 'income'
+    ? ['Data', 'Descrição', 'Categoria', 'Valor (R$)', 'Forma de recebimento', 'Recebido?', 'Observação', 'Mês (auto)']
+    : ['Data', 'Descrição', 'Categoria', 'Valor (R$)', 'Forma de pagamento', 'Pago?', 'Observação', 'Mês (auto)']
+  const balanceDelta = calculateBalanceDelta(kind, draft.amount, draft.settled)
+  const shouldChangeBalance = balanceDelta !== 0
+  const [headers, column, summary] = await Promise.all([
+    readRange(`${sheetName}!A1:H1`),
+    readRange(`${sheetName}!B2:B`),
+    shouldChangeBalance ? readRange('Resumo!A:D') : Promise.resolve([] as SheetRows),
+  ])
+  assertTransactionHeaders(headers[0] ?? [], expectedHeaders, sheetName)
+
+  const rowNumber = findFirstEmptyRow(column, 2)
+  if (rowNumber === null) throw new Error(`Não foi possível localizar uma linha vazia na aba ${sheetName}.`)
+
+  const amount = Number.isFinite(draft.amount) ? draft.amount : Number.NaN
+  if (!draft.description.trim() || !Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Informe uma descrição e um valor maior que zero.')
+  }
+
+  let newBalance: number | null = null
+  if (shouldChangeBalance) {
+    const balanceIndex = summary.findIndex((row) => normalize(row[1] ?? '') === normalize('Saldo real no Santander'))
+    if (balanceIndex < 0) {
+      throw new Error('Não encontrei “Saldo real no Santander” na aba Resumo; o lançamento não foi gravado.')
+    }
+    const currentBalance = parseCurrency(summary[balanceIndex][2])
+    if (currentBalance === null) {
+      throw new Error('O saldo real no Santander não é válido; o lançamento não foi gravado.')
+    }
+    newBalance = currentBalance + calculateBalanceDelta(kind, amount, draft.settled)
+  }
+
+  await updateValues(`${sheetName}!A${rowNumber}:G${rowNumber}`, [[
+    draft.date,
+    draft.description.trim(),
+    draft.category,
+    amount,
+    draft.method,
+    draft.settled ? 'Sim' : 'Não',
+    draft.observation,
+  ]])
+
+  if (newBalance === null) return { rowNumber, balanceUpdated: false }
+
+  const balanceIndex = summary.findIndex((row) => normalize(row[1] ?? '') === normalize('Saldo real no Santander'))
+  try {
+    await updateValues(`Resumo!C${balanceIndex + 1}`, [[newBalance]])
+    return { rowNumber, balanceUpdated: true }
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : 'erro desconhecido'
+    return {
+      rowNumber,
+      balanceUpdated: false,
+      balanceError: `O lançamento foi salvo na linha ${rowNumber} de ${sheetName}, mas o saldo real no Santander não foi atualizado (${message}). Não repita o lançamento; confira e ajuste o saldo na planilha.`,
+    }
+  }
 }
 
 export async function createWish(draft: WishDraft): Promise<number> {
@@ -213,5 +298,12 @@ function assertPendingWish(row: string[] | undefined, expectedIdentity: string):
   }
   if (normalize(row[5] ?? '') !== normalize('Pendente')) {
     throw new Error('Esta vontade não está mais pendente. Atualize a lista para ver o status atual.')
+  }
+}
+
+function assertTransactionHeaders(actual: string[], expected: string[], sheetName: string): void {
+  const matches = expected.every((header, index) => normalize(actual[index] ?? '') === normalize(header))
+  if (!matches) {
+    throw new Error(`A estrutura da aba ${sheetName} não corresponde aos campos esperados. Nenhum lançamento foi gravado.`)
   }
 }

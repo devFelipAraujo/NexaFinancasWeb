@@ -12,6 +12,29 @@ dist
 dist-ssr
 *.local
 
+# Local environment files and secrets
+.env
+.env.*
+!.env.example
+client_secret*.json
+**/client_secret*.json
+credentials.json
+**/credentials.json
+secrets.json
+**/secrets.json
+service-account*.json
+**/service-account*.json
+token.json
+tokens.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

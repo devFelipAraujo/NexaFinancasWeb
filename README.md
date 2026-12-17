@@ -9,6 +9,10 @@ Aplicação web React + TypeScript para acompanhar e atualizar, diretamente no n
 - Notificações do navegador são opcionais. Sem permissão, os alertas aparecem dentro da página. Notificações web funcionam somente com a aba aberta; para avisos com tudo fechado, use o app mobile.
 - Preferências e marcadores de deduplicação são locais ao navegador. O token Google fica somente em memória; dados financeiros não são gravados no `localStorage`.
 
+## Registrar entradas e saídas
+
+Abra **Lançamentos** e escolha a aba **Entrada** ou **Saída**. Os formulários correspondem às colunas A:G da aba selecionada e localizam a primeira linha vazia pela coluna B. A coluna H (mês automático) nunca é escrita. Entradas só aumentam o saldo real quando marcadas como recebidas; saídas só o reduzem quando marcadas como pagas. Uma saída no cartão marcada como não paga não desconta o saldo.
+
 ## Rodar localmente
 
 Requisitos: Node.js 20.19+ ou 22.12+ e npm.
@@ -33,11 +37,11 @@ O acesso usa Google Identity Services e chamadas diretas do navegador para a She
 
 ## GitHub Pages
 
-O caminho base do Vite está configurado em `vite.config.ts` como `/NexaFinancasWeb/`, correspondente ao repositório atual. Se o nome do repositório mudar, ajuste esse valor. O workflow de deploy automático ainda deve ser configurado na fase de acabamento. Para preparar o repositório:
+O caminho base do Vite está configurado em `vite.config.ts` como `/NexaFinancasWeb/`, correspondente ao repositório atual. Se o nome do repositório mudar, ajuste esse valor. O workflow `.github/workflows/deploy.yml` já faz build e deploy a cada push em `main`. Para publicar:
 
 1. Crie um repositório público no GitHub com o nome desejado e envie os arquivos desta aplicação para a branch principal (`main`).
 2. Na configuração do cliente OAuth, adicione também a origem `https://SEU-USUARIO.github.io` (sem o nome do repositório no final).
-3. Quando o workflow de deploy for incluído, abra **Settings → Pages** no GitHub e selecione **GitHub Actions** como fonte de publicação.
+3. Abra **Settings → Pages** no GitHub e selecione **GitHub Actions** como fonte de publicação.
 4. A URL do site será `https://SEU-USUARIO.github.io/NOME-DO-REPOSITORIO/`.
 
 ## Testes e build

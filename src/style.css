@@ -482,3 +482,56 @@ button:focus-visible, a:focus-visible { outline: 3px solid #90c29f; outline-offs
   .toast-stack { right: 15px; bottom: 15px; }
   .approval-modal { padding: 21px 17px; }
 }
+
+.transaction-tabs {
+  display: flex;
+  width: fit-content;
+  gap: 5px;
+  margin: 0 0 14px;
+  padding: 4px;
+  border: 1px solid #e5eae4;
+  border-radius: 9px;
+  background: #eff2ee;
+}
+.transaction-tab {
+  min-width: 125px;
+  min-height: 37px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #78857b;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.transaction-tab > span { font-size: 15px; }
+.transaction-tab.selected { background: #fff; color: #3d7049; box-shadow: 0 1px 3px rgba(36,59,40,.1); }
+.transaction-entry-layout { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); align-items: start; gap: 15px; }
+.transaction-form-panel, .transaction-history-panel { padding: 20px; }
+.transaction-form { margin-top: 17px; }
+.type-tag { padding: 6px 9px; border-radius: 5px; font-size: 9px; font-weight: 600; }
+.income-tag { background: #edf5ed; color: #4a8056; }
+.expense-tag { background: #fbf1eb; color: #a76e48; }
+.settled-field { max-width: 50%; }
+.transaction-impact { padding: 11px 12px; border: 1px solid #dfece0; border-radius: 7px; background: #f3f8f2; color: #58765c; font-size: 10px; line-height: 1.5; }
+.transaction-impact.neutral-impact { border-color: #e8e9df; background: #f8f8f3; color: #7e806b; }
+.transaction-impact.card-impact { border-color: #f0dfc7; background: #fff9ef; color: #8d744f; }
+.transaction-history-panel .transaction-list { margin-top: 17px; }
+.transaction-history-panel .transaction-list-title { display: none; }
+.transaction-history-panel .transaction-row { min-height: 56px; }
+.history-note { margin: 14px 0 0; padding-top: 12px; border-top: 1px solid #edf0ec; color: #929d94; font-size: 9px; line-height: 1.55; }
+.invoice-guidance { margin: -5px 0 0; color: #8e7654; font-size: 9px; line-height: 1.55; }
+
+@media (max-width: 1000px) {
+  .transaction-entry-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 560px) {
+  .transaction-tabs { width: 100%; }
+  .transaction-tab { flex: 1; min-width: 0; }
+  .transaction-form-panel, .transaction-history-panel { padding: 15px 12px; }
+  .settled-field { max-width: none; }
+}
