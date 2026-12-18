@@ -5,13 +5,15 @@ import {
   createWish,
   createTransaction,
   createFueling,
+  createCardPurchase,
   deleteTransaction,
-  readLiveSpreadsheet,
+  payCardInvoice,
   readSpreadsheet,
   rejectWish,
+  SpreadsheetRateLimitError,
   updateTransaction,
+  type CardPurchaseDraft,
   type ExpensePayment,
-  type LiveSpreadsheetData,
   type SheetRows,
   type SpreadsheetData,
   type TransactionDraft,
@@ -19,8 +21,9 @@ import {
   type FuelingDraft,
   type WishDraft,
 } from './services/sheets'
-import { findSummaryValue } from './lib/summary'
+import { findSummaryValue, normalize } from './lib/summary'
 import { formatCurrency, formatDate, formatMonth, parseCurrency, parseDate } from './lib/parsing'
+import { effectiveCardRecords, invoiceMonthForPurchase, readCardRecords, summarizeCard, type CardRecord } from './lib/card'
 import {
   ALERTA_LIVRE_REARMAR,
   ALERTA_LIVRE_MINIMO,
@@ -43,7 +46,7 @@ import {
 import { formatQuantity, readFuelings, summarizeFuelings } from './lib/fuelings'
 import type { FuelingRecord } from './lib/fuelings'
 
-type Screen = 'overview' | 'transactions' | 'transaction-new' | 'transaction-detail' | 'transaction-edit' | 'fuelings' | 'wishes' | 'settings'
+type Screen = 'overview' | 'transactions' | 'transaction-new' | 'transaction-detail' | 'transaction-edit' | 'card' | 'fuelings' | 'wishes' | 'settings'
 
 interface AppSettings {
   notificationsEnabled: boolean
@@ -64,6 +67,9 @@ interface Transaction {
   settled: boolean
   observation: string
   rawValues: string[]
+  cardReference: string | null
+  cardInstallment: number | null
+  cardInstallments: number | null
 }
 
 interface Wish extends TrackedWish {}
@@ -71,7 +77,6 @@ interface Wish extends TrackedWish {}
 const SETTINGS_KEY = 'nexa:settings'
 const LOW_BALANCE_ARMED_KEY = 'nexa:low-balance-armed'
 const RHYTHM_NOTICE_DAY_KEY = 'nexa:rhythm-notice-day'
-const CARD_NOTICE_DAY_KEY = 'nexa:card-notice-day'
 const END_REMINDER_DAY_KEY = 'nexa:end-reminder-day'
 const LAST_WEB_LAUNCH_DAY_KEY = 'nexa:last-web-launch-day'
 const wishCategories = [
@@ -95,6 +100,14 @@ const summaryLabels = {
   monthlyBalance: 'Saldo do mês',
   realBalance: 'Saldo real no Santander',
   creditCard: 'Fatura do cartão (a pagar)',
+  openCard: 'Fatura aberta do cartão (informativo)',
+  cardLimit: 'Limite total do cartão',
+  cardLimitUsed: 'Limite usado',
+  cardLimitAvailable: 'Limite disponível',
+  closingDay: 'Dia de fechamento da fatura',
+  dueDay: 'Dia de vencimento da fatura',
+  nextClosing: 'Próximo fechamento',
+  nextDue: 'Próximo vencimento',
   realSurplus: 'Sobra real',
   reserve: 'Reserva (intocável)',
   freeBalance: 'Livre real',
@@ -132,6 +145,10 @@ export default function App() {
   const createdWishIdentitiesRef = useRef(new Set<string>())
   const noticeIdRef = useRef(0)
   const settingsRef = useRef(settings)
+  const baselineReadyRef = useRef(false)
+  const suppressNextNoticesRef = useRef(false)
+  const rateLimitAttemptsRef = useRef(0)
+  const retryAtRef = useRef(0)
 
   useEffect(() => {
     settingsRef.current = settings
@@ -153,22 +170,19 @@ export default function App() {
 
   const refresh = useCallback((): Promise<void> => {
     if (!authenticated) return Promise.resolve()
+    if (retryAtRef.current > Date.now()) return Promise.resolve()
     if (inFlightRef.current) return inFlightRef.current
 
     setLoading(true)
     setError('')
     const request = (async () => {
       try {
-        let nextData: SpreadsheetData
-        if (dataRef.current) {
-          const live = await readLiveSpreadsheet()
-          nextData = mergeLiveData(dataRef.current, live)
-        } else {
-          nextData = await readSpreadsheet()
-        }
+        const nextData = await readSpreadsheet()
         dataRef.current = nextData
         setData(nextData)
         setLastSynced(new Date())
+        rateLimitAttemptsRef.current = 0
+        retryAtRef.current = 0
       } catch (cause) {
         if (cause instanceof AuthenticationRequiredError) {
           clearGoogleToken()
@@ -179,6 +193,11 @@ export default function App() {
           setData(null)
           setAuthenticated(false)
           setError(cause.message)
+        } else if (cause instanceof SpreadsheetRateLimitError) {
+          rateLimitAttemptsRef.current += 1
+          const delay = Math.min(5 * 60_000, 15_000 * (2 ** (rateLimitAttemptsRef.current - 1)))
+          retryAtRef.current = Date.now() + delay
+          setError(`${cause.message} Nova tentativa em ${Math.ceil(delay / 1000)} segundos.`)
         } else {
           setError(cause instanceof Error ? cause.message : 'Ocorreu um erro ao ler a planilha.')
         }
@@ -203,16 +222,32 @@ export default function App() {
 
   useEffect(() => {
     if (!authenticated) return
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refresh()
-    }, Math.max(15, settings.pollingSeconds) * 1000)
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void refresh()
+    let timer = 0
+    let disposed = false
+    const schedule = () => {
+      if (disposed) return
+      const baseDelay = Math.max(15, settings.pollingSeconds) * 1000
+      const retryDelay = Math.max(0, retryAtRef.current - Date.now())
+      timer = window.setTimeout(() => {
+        if (document.visibilityState === 'visible') {
+          void refresh().finally(schedule)
+        } else {
+          schedule()
+        }
+      }, Math.max(baseDelay, retryDelay))
     }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        window.clearTimeout(timer)
+        void refresh().finally(schedule)
+      }
+    }
+    schedule()
     document.addEventListener('visibilitychange', onVisible)
     window.addEventListener('focus', onVisible)
     return () => {
-      window.clearInterval(interval)
+      disposed = true
+      window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', onVisible)
     }
@@ -233,6 +268,47 @@ export default function App() {
       createdWishIdentitiesRef.current,
       claimNotification,
     )
+    const free = getMetric(data.summary, summaryLabels.freeBalance)
+    const reserve = getMetric(data.summary, summaryLabels.reserve)
+    const pace = getMetric(data.summary, summaryLabels.dailyPace)
+    const currentMetrics: Record<string, number | null> = {
+      livre: free,
+      reserva: reserve,
+      sobra: getMetric(data.summary, summaryLabels.realSurplus),
+      ritmo: pace,
+      vontadesPendentes: wishes.filter((wish) => wish.status === 'Pendente').length,
+    }
+
+    if (!baselineReadyRef.current) {
+      baselineReadyRef.current = true
+      previousFreeRef.current = free
+      previousMetricsRef.current = currentMetrics
+      if (settings.dailyRhythmEnabled) writeStoredValue(RHYTHM_NOTICE_DAY_KEY, today)
+      const closingDate = parseDate(findSummaryValue(data.summary, summaryLabels.nextClosing))
+      if (closingDate && dateKey(closingDate) === today) claimNotification(`card-closing:${today}`)
+      const dueDate = parseDate(findSummaryValue(data.summary, summaryLabels.nextDue))
+      if (dueDate && dateKey(dueDate) === today) claimNotification(`card-due:${today}`)
+      if (settings.endOfDayReminderEnabled && fortalezaHour() >= 20) {
+        writeStoredValue(END_REMINDER_DAY_KEY, today)
+      }
+      return
+    }
+
+    if (suppressNextNoticesRef.current) {
+      suppressNextNoticesRef.current = false
+      previousFreeRef.current = free
+      previousMetricsRef.current = currentMetrics
+      if (settings.dailyRhythmEnabled) writeStoredValue(RHYTHM_NOTICE_DAY_KEY, today)
+      const closingDate = parseDate(findSummaryValue(data.summary, summaryLabels.nextClosing))
+      if (closingDate && dateKey(closingDate) === today) claimNotification(`card-closing:${today}`)
+      const dueDate = parseDate(findSummaryValue(data.summary, summaryLabels.nextDue))
+      if (dueDate && dateKey(dueDate) === today) claimNotification(`card-due:${today}`)
+      if (settings.endOfDayReminderEnabled && fortalezaHour() >= 20) {
+        writeStoredValue(END_REMINDER_DAY_KEY, today)
+      }
+      return
+    }
+
     changes.forEach(({ kind, wish, key }) => {
       if (kind === 'verdict') {
         const body = wish.status === 'Aprovado'
@@ -248,16 +324,6 @@ export default function App() {
       }
     })
 
-    const free = getMetric(data.summary, summaryLabels.freeBalance)
-    const reserve = getMetric(data.summary, summaryLabels.reserve)
-    const pace = getMetric(data.summary, summaryLabels.dailyPace)
-    const currentMetrics: Record<string, number | null> = {
-      livre: free,
-      reserva: reserve,
-      sobra: getMetric(data.summary, summaryLabels.realSurplus),
-      ritmo: pace,
-      vontadesPendentes: wishes.filter((wish) => wish.status === 'Pendente').length,
-    }
     if (previousMetricsRef.current) {
       changedMetricNamesRef.current = Object.keys(currentMetrics).filter((key) =>
         previousMetricsRef.current?.[key] !== currentMetrics[key],
@@ -273,7 +339,7 @@ export default function App() {
       ALERTA_LIVRE_REARMAR,
     )
     writeStoredValue(LOW_BALANCE_ARMED_KEY, String(lowBalance.armed))
-    if (lowBalance.crossedBelow && free !== null) {
+    if (lowBalance.crossedBelow && free !== null && claimNotification(`low-balance:${today}`)) {
       const body = free < 0
         ? `Livre negativo em ${formatCurrency(free)} — isso indica que mexeu na reserva. Ritmo de ${formatCurrency(pace)}/dia. Reserva de ${formatCurrency(reserve)}.`
         : `Livre em ${formatCurrency(free)} — ritmo de ${formatCurrency(pace)}/dia até o fim do mês. Reserva de ${formatCurrency(reserve)} intacta.`
@@ -290,14 +356,13 @@ export default function App() {
       )
     }
 
-    const cardTotal = getUnpaidCardTotal(data)
-    if (cardTotal > 0 && localStorageValue(CARD_NOTICE_DAY_KEY) !== today) {
-      writeStoredValue(CARD_NOTICE_DAY_KEY, today)
-      presentNotice(
-        'Fatura do cartão',
-        `Existe ${formatCurrency(cardTotal)} em gastos/fatura do cartão ainda não pagos.`,
-        `card-bill:${today}`,
-      )
+    const closingDate = parseDate(findSummaryValue(data.summary, summaryLabels.nextClosing))
+    if (closingDate && dateKey(closingDate) === today && claimNotification(`card-closing:${today}`)) {
+      presentNotice('Fechamento do cartão', 'A fatura do cartão fecha hoje.', `card-closing:${today}`)
+    }
+    const dueDate = parseDate(findSummaryValue(data.summary, summaryLabels.nextDue))
+    if (dueDate && dateKey(dueDate) === today && claimNotification(`card-due:${today}`)) {
+      presentNotice('Vencimento do cartão', 'A fatura do cartão vence hoje.', `card-due:${today}`)
     }
 
     const hour = fortalezaHour()
@@ -324,6 +389,8 @@ export default function App() {
       detectorRef.current.reset()
       previousFreeRef.current = null
       previousMetricsRef.current = null
+      baselineReadyRef.current = false
+      suppressNextNoticesRef.current = false
       dataRef.current = null
       setData(null)
       setAuthenticated(true)
@@ -371,6 +438,7 @@ export default function App() {
       const rowNumber = await createWish(draft)
       if (import.meta.env.DEV) console.info(`Vontade gravada na linha ${rowNumber}.`)
       presentNotice('Vontade cadastrada', 'Sua vontade foi salva na planilha para você acompanhar.', `wish-created:${identity}`, false)
+      suppressNextNoticesRef.current = true
       await refreshAfterMutation()
     } catch (cause) {
       if (cause instanceof AuthenticationRequiredError) {
@@ -402,6 +470,7 @@ export default function App() {
         `transaction:${kind}:${result.rowNumber}:${localDateKey()}`,
         false,
       )
+      suppressNextNoticesRef.current = true
       await refreshAfterMutation()
       if (result.balanceError) setError(result.balanceError)
       return true
@@ -419,11 +488,68 @@ export default function App() {
     }
   }
 
+  async function saveCardPurchase(draft: CardPurchaseDraft): Promise<boolean> {
+    setActionBusy(true)
+    setError('')
+    try {
+      const result = await createCardPurchase(draft)
+      writeStoredValue(LAST_WEB_LAUNCH_DAY_KEY, localDateKey())
+      presentNotice(
+        'Compra no cartão registrada',
+        `${result.installments} parcela(s) foram registradas em Saídas e Cartão. Nenhum saldo foi descontado.`,
+        `card-purchase:${result.firstCardRow}:${localDateKey()}`,
+        false,
+      )
+      suppressNextNoticesRef.current = true
+      await refreshAfterMutation()
+      return true
+    } catch (cause) {
+      if (cause instanceof AuthenticationRequiredError) {
+        clearGoogleToken()
+        setAuthenticated(false)
+        setError(cause.message)
+      } else {
+        setError(cause instanceof Error ? cause.message : 'Não foi possível registrar a compra no cartão.')
+      }
+      return false
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function settleCardInvoice(invoiceMonth: string): Promise<void> {
+    setActionBusy(true)
+    setError('')
+    try {
+      const result = await payCardInvoice(invoiceMonth)
+      writeStoredValue(LAST_WEB_LAUNCH_DAY_KEY, localDateKey())
+      suppressNextNoticesRef.current = true
+      await refreshAfterMutation()
+      presentNotice(
+        'Fatura marcada como paga',
+        `${formatCurrency(result.total)} pagos; ${result.items} item(ns) atualizados. Nenhuma saída nova foi criada.`,
+        `card-invoice-paid:${invoiceMonth}:${localDateKey()}`,
+        false,
+      )
+    } catch (cause) {
+      if (cause instanceof AuthenticationRequiredError) {
+        clearGoogleToken()
+        setAuthenticated(false)
+        setError(cause.message)
+      } else {
+        setError(cause instanceof Error ? cause.message : 'Não foi possível pagar a fatura.')
+      }
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
   async function editTransaction(transaction: Transaction, draft: TransactionDraft): Promise<boolean> {
     setActionBusy(true)
     setError('')
     try {
       await updateTransaction(transaction.kind, transaction.rowNumber, transaction.rawValues, draft)
+      suppressNextNoticesRef.current = true
       await refreshAfterMutation()
       setSelectedTransaction(null)
       setScreen('transactions')
@@ -448,6 +574,7 @@ export default function App() {
     setError('')
     try {
       await deleteTransaction(transaction.kind, transaction.rowNumber, transaction.rawValues)
+      suppressNextNoticesRef.current = true
       await refreshAfterMutation()
       setSelectedTransaction(null)
       setScreen('transactions')
@@ -476,6 +603,7 @@ export default function App() {
         console.info(`Abastecimento: linha ${result.fuelingRow}; saída: ${result.expenseRow ?? 'não confirmada'}.`)
       }
       writeStoredValue(LAST_WEB_LAUNCH_DAY_KEY, localDateKey())
+      suppressNextNoticesRef.current = true
       await refreshAfterMutation()
       if (result.error) {
         setError(result.error)
@@ -508,6 +636,7 @@ export default function App() {
       setApprovalWish(null)
       writeStoredValue(LAST_WEB_LAUNCH_DAY_KEY, localDateKey())
       presentNotice('Vontade aprovada', 'A vontade foi aprovada e migrada para Saídas.', `wish-approved:${approvalWish.identity}`, false)
+      suppressNextNoticesRef.current = true
       await refreshAfterMutation()
     } catch (cause) {
       if (cause instanceof AuthenticationRequiredError) {
@@ -527,6 +656,7 @@ export default function App() {
     setError('')
     try {
       await rejectWish(wish.rowNumber, wish.identity)
+      suppressNextNoticesRef.current = true
       await refreshAfterMutation()
     } catch (cause) {
       if (cause instanceof AuthenticationRequiredError) {
@@ -543,7 +673,6 @@ export default function App() {
 
   function navigate(next: Screen) {
     setScreen(next)
-    void refresh()
   }
 
   function signOut() {
@@ -551,6 +680,8 @@ export default function App() {
     detectorRef.current.reset()
     previousFreeRef.current = null
     previousMetricsRef.current = null
+    baselineReadyRef.current = false
+    suppressNextNoticesRef.current = false
     createdWishIdentitiesRef.current.clear()
     dataRef.current = null
     setData(null)
@@ -617,6 +748,9 @@ export default function App() {
             <button className={['transactions', 'transaction-new', 'transaction-detail', 'transaction-edit'].includes(screen) ? 'nav-item active' : 'nav-item'} onClick={() => navigate('transactions')}>
               <span className="nav-icon">↕</span> Lançamentos
             </button>
+            <button className={screen === 'card' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('card')}>
+              <span className="nav-icon">▤</span> Cartão
+            </button>
             <button className={screen === 'fuelings' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('fuelings')}>
               <span className="nav-icon">⛽</span> Abastecimentos
             </button>
@@ -662,7 +796,7 @@ export default function App() {
                 <button onClick={() => void refresh()}>Tentar novamente</button>
               </div>
             )}
-            {screen === 'overview' && <Dashboard data={data} wishes={currentWishes} onOpenWishes={() => navigate('wishes')} onOpenTransactions={() => navigate('transactions')} />}
+            {screen === 'overview' && <Dashboard data={data} wishes={currentWishes} onOpenWishes={() => navigate('wishes')} onOpenTransactions={() => navigate('transactions')} onOpenCard={() => navigate('card')} />}
             {screen === 'transactions' && (
               <TransactionsPage
                 data={data}
@@ -694,6 +828,14 @@ export default function App() {
                 initial={selectedTransaction}
                 onBack={() => navigate('transaction-detail')}
                 onSave={(_kind, draft) => editTransaction(selectedTransaction, draft)}
+              />
+            )}
+            {screen === 'card' && (
+              <CardPage
+                data={data}
+                busy={actionBusy}
+                onCreate={saveCardPurchase}
+                onPayInvoice={settleCardInvoice}
               />
             )}
             {screen === 'fuelings' && <FuelingsPage data={data} busy={actionBusy} onSave={saveFueling} />}
@@ -766,13 +908,24 @@ export default function App() {
   )
 }
 
-function Dashboard({ data, wishes, onOpenWishes, onOpenTransactions }: { data: SpreadsheetData; wishes: Wish[]; onOpenWishes: () => void; onOpenTransactions: () => void }) {
+function Dashboard({ data, wishes, onOpenWishes, onOpenTransactions, onOpenCard }: { data: SpreadsheetData; wishes: Wish[]; onOpenWishes: () => void; onOpenTransactions: () => void; onOpenCard: () => void }) {
   const metric = (label: string) => getMetric(data.summary, label)
   const month = findSummaryValue(data.summary, summaryLabels.month)
   const latestEntries = useMemo(() => getTransactions(data.entries, 'income').slice(0, 4), [data.entries])
   const latestExpenses = useMemo(() => getTransactions(data.expenses, 'expense').slice(0, 4), [data.expenses])
   const pendingWishes = wishes.filter((wish) => wish.status === 'Pendente')
-  const cardTotal = getUnpaidCardTotal(data)
+  const rawCardRecords = useMemo(() => readCardRecords(data.card), [data.card])
+  const closingDay = metric(summaryLabels.closingDay)
+  const cardRecords = useMemo(
+    () => closingDay !== null && Number.isInteger(closingDay)
+      ? effectiveCardRecords(rawCardRecords, closingDay, localDateKey())
+      : rawCardRecords,
+    [closingDay, rawCardRecords],
+  )
+  const cardTotals = summarizeCard(cardRecords)
+  const summaryOpenInvoice = metric(summaryLabels.openCard)
+  const openInvoice = cardRecords.length ? cardTotals.openInvoice : summaryOpenInvoice ?? 0
+  const displayedOpenInvoice = openInvoice > 0 ? openInvoice : null
 
   return (
     <>
@@ -789,23 +942,58 @@ function Dashboard({ data, wishes, onOpenWishes, onOpenTransactions }: { data: S
         </div>
       </section>
 
-      {cardTotal > 0 && (
-        <section className="card-attention" aria-label="Fatura de cartão pendente">
-          <span className="attention-icon" aria-hidden="true">!</span>
-          <div><strong>Fatura do cartão em aberto</strong><span>Gastos/fatura ainda não pagos; o livre só muda quando a fatura for paga.</span></div>
-          <strong className="attention-amount">{formatCurrency(cardTotal)}</strong>
-        </section>
-      )}
+      <section className="financial-question-panel panel" aria-labelledby="spend-question">
+        <div>
+          <p className="eyebrow">DISPONÍVEL SEM MEXER NA RESERVA</p>
+          <h2 id="spend-question">Posso gastar agora?</h2>
+          <p className="summary-how-to">{summaryHint(data.summary, summaryLabels.freeBalance)}</p>
+        </div>
+        <div className="spend-answer">
+          <span>Livre real</span>
+          <strong>{formatCurrency(metric(summaryLabels.freeBalance))}</strong>
+          <span>Ritmo do livre por dia: {formatCurrency(metric(summaryLabels.dailyPace))}</span>
+        </div>
+      </section>
 
-      <section className="metrics-grid" aria-label="Resumo financeiro">
-        <MetricCard title="Livre real" value={metric(summaryLabels.freeBalance)} prominent detail="Disponível sem mexer na reserva" />
-        <MetricCard title="Reserva intocável" value={metric(summaryLabels.reserve)} detail="Seu dinheiro protegido" />
-        <MetricCard title="Sobra real" value={metric(summaryLabels.realSurplus)} detail="Saldo menos fatura do cartão" />
-        <MetricCard title="Saldo no Santander" value={metric(summaryLabels.realBalance)} detail="Seu saldo em conta" />
-        <MetricCard title="Entradas no mês" value={metric(summaryLabels.income)} detail={formatMonth(month)} />
-        <MetricCard title="Saídas no mês" value={metric(summaryLabels.expenses)} detail={formatMonth(month)} />
-        <MetricCard title="Saldo do mês" value={metric(summaryLabels.monthlyBalance)} detail="Entradas menos saídas" />
-        <MetricCard title="Ritmo do livre por dia" value={metric(summaryLabels.dailyPace)} detail="Para acompanhar seu ritmo" />
+      <section className="financial-group" aria-labelledby="bank-question">
+        <h2 id="bank-question">Quanto tem no banco?</h2>
+        <div className="metrics-grid three-metrics">
+          <MetricCard title="Saldo real no Santander" value={metric(summaryLabels.realBalance)} detail={summaryHint(data.summary, summaryLabels.realBalance)} />
+          <MetricCard title="Reserva (intocável)" value={metric(summaryLabels.reserve)} detail={summaryHint(data.summary, summaryLabels.reserve)} />
+          <MetricCard title="Sobra real" value={metric(summaryLabels.realSurplus)} detail={summaryHint(data.summary, summaryLabels.realSurplus)} />
+        </div>
+      </section>
+
+      <section className="financial-group" aria-labelledby="month-question">
+        <h2 id="month-question">Como {formatMonth(month)} está fechando?</h2>
+        <div className="metrics-grid three-metrics">
+          <MetricCard title="Entradas no mês" value={metric(summaryLabels.income)} detail={summaryHint(data.summary, summaryLabels.income)} />
+          <MetricCard title="Saídas no mês" value={metric(summaryLabels.expenses)} detail={summaryHint(data.summary, summaryLabels.expenses)} />
+          <MetricCard title="Saldo do mês" value={metric(summaryLabels.monthlyBalance)} detail={summaryHint(data.summary, summaryLabels.monthlyBalance)} />
+        </div>
+        <p className="accounting-warning">Saldo do mês é número de papel: inclui cartão ainda não pago e não é o dinheiro na conta.</p>
+      </section>
+
+      <section className="financial-group card-summary-group" aria-labelledby="card-question">
+        <div className="panel-heading">
+          <div><p className="eyebrow">INFORMAÇÃO, NÃO DESCONTO DO LIVRE</p><h2 id="card-question">Como está o cartão?</h2></div>
+          <button className="panel-link" onClick={onOpenCard}>Abrir Cartão <span aria-hidden="true">→</span></button>
+        </div>
+        <div className="metrics-grid three-metrics">
+          <MetricCard title="Fatura aberta (informativo)" value={displayedOpenInvoice} detail={summaryHint(data.summary, summaryLabels.openCard)} emptyMessage="Nenhuma fatura aberta" />
+          <MetricCard title="Fatura do cartão (a pagar)" value={metric(summaryLabels.creditCard)} detail={summaryHint(data.summary, summaryLabels.creditCard)} emptyMessage="Sem valor configurado" />
+          <MetricCard title="Limite total" value={metric(summaryLabels.cardLimit)} detail={summaryHint(data.summary, summaryLabels.cardLimit)} emptyMessage="Configure o limite no Resumo" />
+          <MetricCard title="Limite usado" value={metric(summaryLabels.cardLimitUsed) ?? cardTotals.usedLimit} detail={summaryHint(data.summary, summaryLabels.cardLimitUsed)} />
+          <MetricCard title="Limite disponível" value={metric(summaryLabels.cardLimitAvailable)} detail={summaryHint(data.summary, summaryLabels.cardLimitAvailable)} emptyMessage="Configure o limite no Resumo" />
+          <SummaryTextCard title="Próximo fechamento" value={findSummaryValue(data.summary, summaryLabels.nextClosing)} />
+          <SummaryTextCard title="Próximo vencimento" value={findSummaryValue(data.summary, summaryLabels.nextDue)} emptyMessage={findSummaryValue(data.summary, summaryLabels.dueDay) ? 'Sem data calculada' : 'Configure o vencimento no Resumo'} />
+        </div>
+        {metric(summaryLabels.cardLimit) !== null && metric(summaryLabels.cardLimitUsed) !== null && (
+          <CardLimitBar used={metric(summaryLabels.cardLimitUsed) ?? 0} limit={metric(summaryLabels.cardLimit) ?? 0} />
+        )}
+        {cardRecords.filter((record) => record.status === 'Aberta').length === 0 && (
+          <p className="card-empty-note">Nenhuma fatura aberta. A compra no cartão não deve reduzir o livre antes do pagamento.</p>
+        )}
       </section>
 
       <div className="dashboard-columns">
@@ -923,6 +1111,229 @@ function TransactionsPage({
   )
 }
 
+function CardPage({
+  data,
+  busy,
+  onCreate,
+  onPayInvoice,
+}: {
+  data: SpreadsheetData
+  busy: boolean
+  onCreate: (draft: CardPurchaseDraft) => Promise<boolean>
+  onPayInvoice: (invoiceMonth: string) => Promise<void>
+}) {
+  const [date, setDate] = useState(localDateKey())
+  const [description, setDescription] = useState('')
+  const [category, setCategory] = useState('Compras')
+  const [amount, setAmount] = useState('')
+  const [installments, setInstallments] = useState('1')
+  const [observation, setObservation] = useState('')
+  const rawRecords = useMemo(() => readCardRecords(data.card), [data.card])
+  const closingDayValue = getMetric(data.summary, summaryLabels.closingDay)
+  const records = useMemo(
+    () => closingDayValue !== null && Number.isInteger(closingDayValue)
+      ? effectiveCardRecords(rawRecords, closingDayValue, localDateKey())
+      : rawRecords,
+    [closingDayValue, rawRecords],
+  )
+  const totals = summarizeCard(records)
+  const summaryOpenInvoice = getMetric(data.summary, summaryLabels.openCard)
+  const openInvoice = records.length ? totals.openInvoice : summaryOpenInvoice ?? 0
+  const amountValue = parseCurrency(amount)
+  const installmentCount = Number(installments)
+  const closingDay = closingDayValue !== null && Number.isInteger(closingDayValue) ? closingDayValue : null
+  let previewInvoiceMonth: string | null = null
+  if (closingDay !== null && date) {
+    try {
+      previewInvoiceMonth = invoiceMonthForPurchase(date, closingDay)
+    } catch {
+      previewInvoiceMonth = null
+    }
+  }
+  const previewInstallment = amountValue !== null && installmentCount > 0
+    ? Math.round((amountValue / installmentCount) * 100) / 100
+    : null
+  const limit = getMetric(data.summary, summaryLabels.cardLimit)
+  const usedLimit = getMetric(data.summary, summaryLabels.cardLimitUsed) ?? totals.usedLimit
+  const displayUsedLimit = limit === null && records.length === 0 ? null : usedLimit
+
+  const invoiceGroups = useMemo(() => {
+    const groups = new Map<string, CardRecord[]>()
+    records.forEach((record) => {
+      const current = groups.get(record.invoiceMonth) ?? []
+      current.push(record)
+      groups.set(record.invoiceMonth, current)
+    })
+    return [...groups.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([month, items]) => ({
+        month,
+        items: items.sort((left, right) =>
+          cardStatusOrder(left.status) - cardStatusOrder(right.status) ||
+          left.installment - right.installment,
+        ),
+      }))
+  }, [records])
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (
+      !description.trim() ||
+      amountValue === null ||
+      amountValue <= 0 ||
+      !Number.isInteger(installmentCount) ||
+      installmentCount < 1 ||
+      installmentCount > 200 ||
+      closingDay === null
+    ) return
+    const saved = await onCreate({
+      date,
+      description: description.trim(),
+      category,
+      total: amountValue,
+      installments: installmentCount,
+      observation: observation.trim(),
+    })
+    if (saved) {
+      setDate(localDateKey())
+      setDescription('')
+      setCategory('Compras')
+      setAmount('')
+      setInstallments('1')
+      setObservation('')
+    }
+  }
+
+  function confirmInvoicePayment(month: string, items: CardRecord[]) {
+    const openItems = items.filter((item) => item.status === 'Aberta')
+    const total = openItems.reduce((sum, item) => sum + Math.round(item.installmentAmount * 100) / 100, 0)
+    const itemList = openItems.map((item) =>
+      `• ${item.description} (${item.installment}/${item.installments}) — ${formatCurrency(item.installmentAmount)}`,
+    ).join('\n')
+    const confirmed = window.confirm(
+      `Marcar como paga a fatura de ${formatMonth(`${month}-01`)}?\n\nTotal: ${formatCurrency(total)}\n\n${itemList}\n\nIsso marcará os gastos vinculados como pagos e descontará o saldo uma única vez. Nenhuma saída nova será criada.`,
+    )
+    if (confirmed) void onPayInvoice(month)
+  }
+
+  return (
+    <>
+      <section className="page-heading">
+        <div>
+          <p className="eyebrow">FATURAS E PARCELAS</p>
+          <h1>Cartão</h1>
+          <p className="heading-subtitle">Acompanhe as faturas sem confundir limite, compras e dinheiro em conta.</p>
+        </div>
+      </section>
+
+      <section className="panel card-account-panel">
+        <div className="card-account-dates">
+          <div><span>Próximo fechamento</span><strong>{summaryDateValue(data.summary, summaryLabels.nextClosing, '—')}</strong></div>
+          <div><span>Próximo vencimento</span><strong>{summaryDateValue(
+            data.summary,
+            summaryLabels.nextDue,
+            getMetric(data.summary, summaryLabels.dueDay) === null ? 'Configure o vencimento no Resumo' : 'Sem data calculada',
+          )}</strong></div>
+          <div><span>Fatura aberta (informativo)</span><strong>{openInvoice > 0 ? formatCurrency(openInvoice) : 'Nenhuma fatura aberta'}</strong></div>
+          <div><span>Fatura do cartão (a pagar)</span><strong>{formatCurrency(getMetric(data.summary, summaryLabels.creditCard))}</strong></div>
+        </div>
+        {limit === null ? (
+          <p className="card-empty-note">Configure o limite no Resumo para acompanhar o crédito disponível.</p>
+        ) : (
+          <>
+            <CardLimitBar used={displayUsedLimit ?? 0} limit={limit} />
+            <p className="card-available">Limite disponível: {formatCurrency(getMetric(data.summary, summaryLabels.cardLimitAvailable))}</p>
+          </>
+        )}
+      </section>
+
+      <div className="card-page-layout">
+        <section className="panel card-purchase-panel">
+          <div className="panel-heading">
+            <div><p className="eyebrow">CADASTRO RÁPIDO</p><h2>Nova compra no cartão</h2></div>
+          </div>
+          <form className="wish-form" onSubmit={(event) => void submit(event)}>
+            <label>Descrição<input value={description} onChange={(event) => setDescription(event.target.value)} required maxLength={120} placeholder="Ex.: eletrodoméstico" /></label>
+            <div className="form-grid">
+              <label>Categoria<select value={category} onChange={(event) => setCategory(event.target.value)}>{wishCategories.map((item) => <option key={item}>{item}</option>)}</select></label>
+              <label>Data da compra<input type="date" value={date} onChange={(event) => setDate(event.target.value)} required /></label>
+            </div>
+            <div className="form-grid">
+              <label>Valor total (R$)<input value={amount} onChange={(event) => setAmount(event.target.value)} inputMode="decimal" required placeholder="0,00" /></label>
+              <label>Parcelas<input type="number" min="1" max="200" step="1" value={installments} onChange={(event) => setInstallments(event.target.value)} required /></label>
+            </div>
+            <label>Observação<textarea value={observation} onChange={(event) => setObservation(event.target.value)} rows={2} maxLength={300} placeholder="Opcional" /></label>
+            <div className="transaction-impact card-impact">
+              {previewInvoiceMonth && previewInstallment !== null
+                ? `Prévia: ${formatCurrency(previewInstallment)} por parcela · primeira fatura em ${formatMonth(`${previewInvoiceMonth}-01`)}. O valor da parcela será calculado pela planilha.`
+                : closingDay === null
+                  ? 'Configure o dia de fechamento da fatura no Resumo para calcular a fatura da compra.'
+                  : 'Informe um valor e o número de parcelas para ver a prévia.'}
+            </div>
+            <p className="card-purchase-note">A compra será registrada em Saídas e Cartão. Enquanto não paga, não desconta o saldo real nem a reserva.</p>
+            <button className="primary-button form-submit" type="submit" disabled={
+              busy ||
+              !description.trim() ||
+              amountValue === null ||
+              amountValue <= 0 ||
+              !Number.isInteger(installmentCount) ||
+              installmentCount < 1 ||
+              installmentCount > 200 ||
+              closingDay === null
+            }>{busy ? 'Salvando...' : 'Salvar compra'}</button>
+          </form>
+        </section>
+
+        <section className="panel card-invoices-panel">
+          <div className="panel-heading">
+            <div><p className="eyebrow">ACOMPANHAMENTO</p><h2>Faturas</h2></div>
+            <span className="readonly-badge">{records.length} parcelas</span>
+          </div>
+          {invoiceGroups.length ? (
+            <div className="card-invoice-groups">
+              {invoiceGroups.map(({ month, items }) => (
+                <section className="card-invoice-group" key={month}>
+                  <div className="card-invoice-heading">
+                    <h3>{formatMonth(`${month}-01`)}</h3>
+                    <strong>{formatCurrency(items.filter((item) => item.status === 'Aberta').reduce((sum, item) => sum + Math.round(item.installmentAmount * 100) / 100, 0))} em aberto</strong>
+                  </div>
+                  {(['Aberta', 'Futura', 'Paga'] as const).map((status) => {
+                    const statusItems = items.filter((item) => item.status === status)
+                    if (!statusItems.length) return null
+                    return (
+                      <div className="card-status-group" key={status}>
+                        <div className="card-status-heading"><span className={`status-badge status-${status.toLocaleLowerCase('pt-BR')}`}>{status}</span>
+                          {status === 'Aberta' && (
+                            <button className="pay-invoice-button" disabled={busy} onClick={() => confirmInvoicePayment(month, statusItems)}>
+                              {busy ? 'Atualizando...' : 'Pagar fatura'}
+                            </button>
+                          )}
+                        </div>
+                        {statusItems.map((record) => (
+                          <article className="card-purchase-row" key={record.rowNumber}>
+                            <div><strong>{record.description}</strong><span>{record.category || 'Sem categoria'} · parcela {record.installment}/{record.installments}</span></div>
+                            <strong>{formatCurrency(record.installmentAmount)}</strong>
+                            <small>Total da compra: {formatCurrency(record.purchaseTotal)}{record.origin ? ` · ${record.origin}` : ''}</small>
+                            {record.closingDate && <small>Fechamento: {formatDate(record.closingDate)}</small>}
+                            {record.dueDate
+                              ? <small>Vencimento: {formatDate(record.dueDate)}</small>
+                              : <small>Vencimento: Configure o vencimento no Resumo</small>}
+                            {cleanCardObservation(record.observation) && <small>{cleanCardObservation(record.observation)}</small>}
+                          </article>
+                        ))}
+                      </div>
+                    )
+                  })}
+                </section>
+              ))}
+            </div>
+          ) : <div className="empty-state large-empty"><span aria-hidden="true">▤</span><p>Nenhuma compra no cartão registrada.</p></div>}
+        </section>
+      </div>
+    </>
+  )
+}
+
 function TransactionFormPage({
   busy,
   initial,
@@ -934,14 +1345,15 @@ function TransactionFormPage({
   onBack: () => void
   onSave: (kind: TransactionKind, draft: TransactionDraft) => Promise<boolean>
 }) {
+  const isCardExpense = initial?.kind === 'expense' && initial.method === 'Cartão de crédito'
   const [kind, setKind] = useState<TransactionKind>(initial?.kind ?? 'income')
   const [date, setDate] = useState(initial ? toDateInput(initial.date) : localDateKey())
-  const [description, setDescription] = useState(initial?.description ?? '')
+  const [description, setDescription] = useState(initial ? displayTransactionDescription(initial) : '')
   const [category, setCategory] = useState(initial?.category ?? 'Renda')
   const [amount, setAmount] = useState(initial?.amount === null || initial?.amount === undefined ? '' : String(initial.amount).replace('.', ','))
   const [method, setMethod] = useState(initial?.method || 'Pix')
   const [settled, setSettled] = useState(initial?.settled ?? true)
-  const [observation, setObservation] = useState(initial?.observation ?? '')
+  const [observation, setObservation] = useState(initial ? cleanCardObservation(initial.observation) : '')
   const parsedAmount = parseCurrency(amount)
   const isIncome = kind === 'income'
   const methods = isIncome
@@ -954,6 +1366,7 @@ function TransactionFormPage({
     ? [initial.method, ...methods]
     : methods
   const editing = Boolean(initial)
+  const isCreditCardMethod = !isIncome && method === 'Cartão de crédito'
 
   function changeKind(next: TransactionKind) {
     setKind(next)
@@ -1017,14 +1430,14 @@ function TransactionFormPage({
           <label>Descrição<input value={description} onChange={(event) => setDescription(event.target.value)} required maxLength={120} placeholder={isIncome ? 'Ex.: salário, venda, reembolso' : 'Ex.: mercado, transporte, conta'} /></label>
           <div className="form-grid">
             <label>Categoria<select value={category} onChange={(event) => setCategory(event.target.value)}>{categories.map((item) => <option key={item}>{item}</option>)}</select></label>
-            <label>{isIncome ? 'Forma de recebimento' : 'Forma de pagamento'}<select value={method} onChange={(event) => {
+            <label>{isIncome ? 'Forma de recebimento' : 'Forma de pagamento'}<select value={method} disabled={isCardExpense} onChange={(event) => {
               setMethod(event.target.value)
               if (!isIncome && event.target.value === 'Cartão de crédito') setSettled(false)
             }}>{availableMethods.map((item) => <option key={item}>{item}</option>)}</select></label>
           </div>
           <label className="settled-field">
             {isIncome ? 'Recebido?' : 'Pago?'}
-            <select value={settled ? 'Sim' : 'Não'} onChange={(event) => setSettled(event.target.value === 'Sim')}>
+            <select value={settled ? 'Sim' : 'Não'} disabled={isCardExpense || isCreditCardMethod} onChange={(event) => setSettled(event.target.value === 'Sim')}>
               <option value="Sim">Sim</option><option value="Não">Não</option>
             </select>
           </label>
@@ -1064,19 +1477,32 @@ function TransactionDetailPage({
   onDelete: () => void
 }) {
   const isIncome = transaction.kind === 'income'
+  const isCardExpense = !isIncome && transaction.method === 'Cartão de crédito'
   function confirmDelete() {
-    if (window.confirm(`Excluir “${transaction.description}”? Esta ação não pode ser desfeita.`)) onDelete()
+    const description = displayTransactionDescription(transaction)
+    const scope = isCardExpense && transaction.cardInstallments && transaction.cardInstallments > 1
+      ? ' A compra inteira e todas as parcelas vinculadas serão removidas.'
+      : ''
+    if (window.confirm(`Excluir “${description}”?${scope} Esta ação não pode ser desfeita.`)) onDelete()
   }
 
   return (
     <>
       <section className="page-heading">
-        <div><p className="eyebrow">DETALHES DO REGISTRO</p><h1>{transaction.description}</h1><p className="heading-subtitle">{isIncome ? 'Entrada' : 'Saída'} · linha {transaction.rowNumber} da planilha</p></div>
+        <div><p className="eyebrow">DETALHES DO REGISTRO</p><h1>{displayTransactionDescription(transaction)}</h1><p className="heading-subtitle">{isIncome ? 'Entrada' : isCardExpense ? 'Compra no cartão' : 'Saída'}{transaction.cardInstallment && transaction.cardInstallments ? ` · parcela ${transaction.cardInstallment}/${transaction.cardInstallments}` : ''} · linha {transaction.rowNumber} da planilha</p></div>
         <button className="secondary-button" onClick={onBack}>Voltar ao histórico</button>
       </section>
       <section className="panel transaction-detail-panel">
         {transaction.observation.includes('Origem: aba Abastecimentos') && (
           <p className="transaction-caution" role="note">Este lançamento está vinculado a um abastecimento. Alterá-lo ou excluí-lo aqui não modifica o registro na aba Abastecimentos.</p>
+        )}
+        {isCardExpense && transaction.cardReference && (
+          <p className="transaction-caution" role="note">
+            Esta compra está vinculada à aba Cartão. Editar altera todas as parcelas; o pagamento da fatura deve ser feito na tela Cartão.
+          </p>
+        )}
+        {isCardExpense && !transaction.cardReference && (
+          <p className="transaction-caution" role="note">Este gasto de cartão não tem vínculo com a aba Cartão. Corrija a planilha antes de alterá-lo para evitar divergência.</p>
         )}
         <div className="transaction-detail-amount">
           <span className={isIncome ? 'type-tag income-tag' : 'type-tag expense-tag'}>{isIncome ? 'Entrada' : 'Saída'}</span>
@@ -1087,11 +1513,15 @@ function TransactionDetailPage({
           <div><dt>Categoria</dt><dd>{transaction.category || '—'}</dd></div>
           <div><dt>{isIncome ? 'Forma de recebimento' : 'Forma de pagamento'}</dt><dd>{transaction.method || '—'}</dd></div>
           <div><dt>{isIncome ? 'Recebido' : 'Pago'}</dt><dd>{transaction.settled ? 'Sim' : 'Não'}</dd></div>
-          <div className="transaction-detail-observation"><dt>Observação</dt><dd>{transaction.observation || '—'}</dd></div>
+          <div className="transaction-detail-observation"><dt>Observação</dt><dd>{cleanCardObservation(transaction.observation) || '—'}</dd></div>
         </dl>
         <div className="transaction-detail-actions">
-          <button className="secondary-button" onClick={onEdit} disabled={busy}>Editar lançamento</button>
-          <button className="delete-button" onClick={confirmDelete} disabled={busy}>{busy ? 'Excluindo...' : 'Excluir lançamento'}</button>
+          {(!isCardExpense || transaction.cardReference) && (
+            <>
+              <button className="secondary-button" onClick={onEdit} disabled={busy}>Editar lançamento</button>
+              <button className="delete-button" onClick={confirmDelete} disabled={busy}>{busy ? 'Excluindo...' : 'Excluir lançamento'}</button>
+            </>
+          )}
         </div>
       </section>
     </>
@@ -1104,6 +1534,33 @@ function toDateInput(value: string): string {
   const month = String(date.getMonth() + 1).padStart(2, '0')
   const day = String(date.getDate()).padStart(2, '0')
   return `${date.getFullYear()}-${month}-${day}`
+}
+
+function dateKey(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${date.getFullYear()}-${month}-${day}`
+}
+
+function summaryDateValue(rows: SheetRows, label: string, emptyMessage: string): string {
+  const value = findSummaryValue(rows, label)
+  if (!value?.trim()) return emptyMessage
+  const date = parseDate(value)
+  return date ? formatDate(value) : value
+}
+
+function cardStatusOrder(status: CardRecord['status']): number {
+  return status === 'Aberta' ? 0 : status === 'Futura' ? 1 : 2
+}
+
+function cleanCardObservation(value: string): string {
+  return value.replace(/(?:^|\s*\|\s*)NexaCardRef=[a-z0-9]+:\d+\/\d+/gi, '').trim()
+}
+
+function displayTransactionDescription(transaction: Transaction): string {
+  return transaction.cardReference
+    ? transaction.description.replace(/\s+\(\d+\/\d+\)$/, '')
+    : transaction.description
 }
 
 function FuelingsPage({
@@ -1474,13 +1931,35 @@ function SettingToggle({ title, description, checked, onChange }: { title: strin
   )
 }
 
-function MetricCard({ title, value, detail, prominent = false }: { title: string; value: number | null; detail: string; prominent?: boolean }) {
+function MetricCard({ title, value, detail, prominent = false, emptyMessage }: { title: string; value: number | null; detail: string; prominent?: boolean; emptyMessage?: string }) {
   return (
     <article className={prominent ? 'metric-card metric-primary' : 'metric-card'}>
       <div className="metric-label"><span className="metric-dot" />{title}</div>
-      <div className="metric-value">{formatCurrency(value)}</div>
+      <div className={value === null ? 'metric-value metric-empty-value' : 'metric-value'}>{value === null ? emptyMessage ?? '—' : formatCurrency(value)}</div>
       <div className="metric-detail">{detail}</div>
     </article>
+  )
+}
+
+function SummaryTextCard({ title, value, emptyMessage = '—' }: { title: string; value: string | undefined; emptyMessage?: string }) {
+  const parsedDate = parseDate(value)
+  const displayedValue = parsedDate ? formatDate(value) : value?.trim() || emptyMessage
+  return (
+    <article className="metric-card">
+      <div className="metric-label"><span className="metric-dot" />{title}</div>
+      <div className="metric-value summary-text-value">{displayedValue}</div>
+      <div className="metric-detail">Conforme o Resumo da planilha</div>
+    </article>
+  )
+}
+
+function CardLimitBar({ used, limit }: { used: number; limit: number }) {
+  const percentage = limit > 0 ? Math.max(0, Math.min(100, (used / limit) * 100)) : 0
+  return (
+    <div className="card-limit-progress">
+      <div><span>Limite utilizado</span><strong>{formatCurrency(used)} de {formatCurrency(limit)}</strong></div>
+      <progress value={percentage} max={100} aria-label={`Limite do cartão utilizado: ${Math.round(percentage)} por cento`} />
+    </div>
   )
 }
 
@@ -1501,18 +1980,24 @@ function TransactionList({ title, items, variant }: { title: string; items: Tran
 
 function getTransactions(rows: SheetRows, kind: TransactionKind): Transaction[] {
   return rows.slice(1)
-    .map((row, index) => ({
-      kind,
-      rowNumber: index + 2,
-      date: row[0] ?? '',
-      description: row[1]?.trim() ?? '',
-      category: row[2] ?? '',
-      amount: parseCurrency(row[3]),
-      method: row[4] ?? '',
-      settled: row[5]?.trim().toLocaleLowerCase('pt-BR') === 'sim',
-      observation: row[6] ?? '',
-      rawValues: Array.from({ length: 7 }, (_, cellIndex) => row[cellIndex] ?? ''),
-    }))
+    .map((row, index) => {
+      const marker = row[6]?.match(/NexaCardRef=([a-z0-9]+):(\d+)\/(\d+)/i)
+      return {
+        kind,
+        rowNumber: index + 2,
+        date: row[0] ?? '',
+        description: row[1]?.trim() ?? '',
+        category: row[2] ?? '',
+        amount: parseCurrency(row[3]),
+        method: row[4] ?? '',
+        settled: row[5]?.trim().toLocaleLowerCase('pt-BR') === 'sim',
+        observation: row[6] ?? '',
+        rawValues: Array.from({ length: 7 }, (_, cellIndex) => row[cellIndex] ?? ''),
+        cardReference: marker?.[1] ?? null,
+        cardInstallment: marker ? Number(marker[2]) : null,
+        cardInstallments: marker ? Number(marker[3]) : null,
+      }
+    })
     .filter((transaction) => Boolean(transaction.description))
     .sort((left, right) => dateTimestamp(right.date) - dateTimestamp(left.date))
 }
@@ -1521,26 +2006,9 @@ function getMetric(rows: SheetRows, label: string): number | null {
   return parseCurrency(findSummaryValue(rows, label))
 }
 
-function getUnpaidCardTotal(data: Pick<SpreadsheetData, 'summary' | 'expenses'>): number {
-  const summaryBill = Math.max(0, getMetric(data.summary, summaryLabels.creditCard) ?? 0)
-  const unpaidCardExpenses = data.expenses.slice(1).reduce((total, row) => {
-    const isUnpaid = row[5]?.trim().toLocaleLowerCase('pt-BR') === 'não' || row[5]?.trim().toLocaleLowerCase('pt-BR') === 'nao'
-    const paymentOrCategory = `${row[2] ?? ''} ${row[4] ?? ''}`.toLocaleLowerCase('pt-BR')
-    if (!isUnpaid || !paymentOrCategory.includes('cart')) return total
-    return total + Math.max(0, parseCurrency(row[3]) ?? 0)
-  }, 0)
-  return Math.max(summaryBill, unpaidCardExpenses)
-}
-
-function mergeLiveData(current: SpreadsheetData, live: LiveSpreadsheetData): SpreadsheetData {
-  return {
-    ...current,
-    summary: live.summary,
-    entries: live.entries,
-    expenses: live.expenses,
-    wishes: live.wishes,
-    abastecimentos: live.abastecimentos,
-  }
+function summaryHint(rows: SheetRows, label: string): string {
+  const row = rows.find((candidate) => normalize(candidate[1] ?? '') === normalize(label))
+  return row?.[3]?.trim() ?? ''
 }
 
 function loadSettings(): AppSettings {
@@ -1578,6 +2046,7 @@ function screenTitle(screen: Screen): string {
   if (screen === 'transactions' || screen === 'transaction-detail') return 'Lançamentos'
   if (screen === 'transaction-new') return 'Novo lançamento'
   if (screen === 'transaction-edit') return 'Editar lançamento'
+  if (screen === 'card') return 'Cartão'
   if (screen === 'fuelings') return 'Abastecimentos'
   if (screen === 'wishes') return 'Vontades'
   if (screen === 'settings') return 'Configurações'

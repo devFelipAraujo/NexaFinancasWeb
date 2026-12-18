@@ -4,14 +4,18 @@ Aplicação web React + TypeScript para acompanhar e atualizar, diretamente no n
 
 ## Vontades, alertas e sincronização
 
-- A aba Resumo, as vontades e os gastos de cartão em aberto são atualizados automaticamente enquanto a página está visível. O intervalo padrão é 30 segundos (configurável, mínimo de 15); atualizar manualmente, voltar à aba ou navegar pelo app também força uma leitura.
+- Cada sincronização faz um `values:batchGet` com Resumo, Entradas, Saídas, Vontades, Meses, Abastecimentos e Cartão. O intervalo padrão é 30 segundos (configurável, mínimo de 15); a leitura automática pausa em segundo plano e erros 429 ativam backoff exponencial.
 - Vontades novas são gravadas na primeira linha vazia entre 2 e 101, nunca com `append`. As colunas de fórmula G/H são preservadas. Ao aprovar, a vontade migra para Saídas; pagamento no cartão fica como não pago, enquanto pagamento à vista reduz o saldo do Santander.
 - Notificações do navegador são opcionais. Sem permissão, os alertas aparecem dentro da página. Notificações web funcionam somente com a aba aberta; para avisos com tudo fechado, use o app mobile.
 - Preferências e marcadores de deduplicação são locais ao navegador. O token Google fica somente em memória; dados financeiros não são gravados no `localStorage`.
 
 ## Consultar e registrar lançamentos
 
-Em **Lançamentos**, consulte entradas e saídas no histórico. Selecione um registro para ver seus detalhes e, nessa tela, editar ou excluir. Use **Novo lançamento** para abrir separadamente o formulário de entrada ou saída. As alterações são gravadas nas colunas A:G da linha selecionada; a coluna H (mês automático) não é alterada. O saldo real é ajustado conforme a diferença entre os valores recebidos/pagos antes e depois da alteração. Entradas só aumentam o saldo real quando marcadas como recebidas; saídas só o reduzem quando marcadas como pagas. Uma saída no cartão marcada como não paga não desconta o saldo.
+Em **Lançamentos**, consulte entradas e saídas no histórico. Selecione um registro para ver seus detalhes e, nessa tela, editar ou excluir. Use **Novo lançamento** para abrir separadamente o formulário de entrada ou saída. As alterações são gravadas nas colunas A:G da linha selecionada; a coluna H (mês automático) não é alterada. O saldo real é ajustado conforme a diferença entre os valores recebidos/pagos antes e depois da alteração. Compras vinculadas ao cartão mantêm todas as parcelas sincronizadas e só podem ser pagas pela tela Cartão.
+
+## Cartão
+
+A tela **Cartão** consulta a aba Cartão e mostra as parcelas por mês/status, limite e datas calculadas pelo Resumo. Compras novas criam Saídas pendentes e uma linha por parcela na aba Cartão; parcelas futuras não reduzem o saldo. Ao pagar uma fatura, confirme a lista e o total: o app marca as Saídas correspondentes como pagas, muda o status das parcelas e desconta o saldo uma vez, sem criar outra saída. A coluna Fatura do cartão (a pagar) é ajustada somente nessa ação. As fórmulas G, I e J e a coluna H automática de Saídas são preservadas.
 
 ## Abastecimentos
 
