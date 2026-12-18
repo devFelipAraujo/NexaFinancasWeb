@@ -5,9 +5,11 @@ import {
   createWish,
   createTransaction,
   createFueling,
+  deleteTransaction,
   readLiveSpreadsheet,
   readSpreadsheet,
   rejectWish,
+  updateTransaction,
   type ExpensePayment,
   type LiveSpreadsheetData,
   type SheetRows,
@@ -41,7 +43,7 @@ import {
 import { formatQuantity, readFuelings, summarizeFuelings } from './lib/fuelings'
 import type { FuelingRecord } from './lib/fuelings'
 
-type Screen = 'overview' | 'transactions' | 'fuelings' | 'wishes' | 'settings'
+type Screen = 'overview' | 'transactions' | 'transaction-new' | 'transaction-detail' | 'transaction-edit' | 'fuelings' | 'wishes' | 'settings'
 
 interface AppSettings {
   notificationsEnabled: boolean
@@ -52,10 +54,16 @@ interface AppSettings {
 }
 
 interface Transaction {
+  kind: TransactionKind
+  rowNumber: number
   date: string
   description: string
   category: string
   amount: number | null
+  method: string
+  settled: boolean
+  observation: string
+  rawValues: string[]
 }
 
 interface Wish extends TrackedWish {}
@@ -114,6 +122,7 @@ export default function App() {
   const [actionBusy, setActionBusy] = useState(false)
   const [approvalWish, setApprovalWish] = useState<Wish | null>(null)
   const [paymentMethod, setPaymentMethod] = useState<ExpensePayment>('Pix')
+  const [selectedTransaction, setSelectedTransaction] = useState<Transaction | null>(null)
   const dataRef = useRef<SpreadsheetData | null>(null)
   const inFlightRef = useRef<Promise<void> | null>(null)
   const detectorRef = useRef(new WishChangeDetector())
@@ -410,6 +419,54 @@ export default function App() {
     }
   }
 
+  async function editTransaction(transaction: Transaction, draft: TransactionDraft): Promise<boolean> {
+    setActionBusy(true)
+    setError('')
+    try {
+      await updateTransaction(transaction.kind, transaction.rowNumber, transaction.rawValues, draft)
+      await refreshAfterMutation()
+      setSelectedTransaction(null)
+      setScreen('transactions')
+      presentNotice('Lançamento atualizado', 'As alterações foram salvas na planilha.', `transaction-updated:${transaction.kind}:${transaction.rowNumber}`, false)
+      return true
+    } catch (cause) {
+      if (cause instanceof AuthenticationRequiredError) {
+        clearGoogleToken()
+        setAuthenticated(false)
+        setError(cause.message)
+      } else {
+        setError(cause instanceof Error ? cause.message : 'Não foi possível editar o lançamento.')
+      }
+      return false
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function removeTransaction(transaction: Transaction): Promise<boolean> {
+    setActionBusy(true)
+    setError('')
+    try {
+      await deleteTransaction(transaction.kind, transaction.rowNumber, transaction.rawValues)
+      await refreshAfterMutation()
+      setSelectedTransaction(null)
+      setScreen('transactions')
+      presentNotice('Lançamento excluído', 'O lançamento foi removido da planilha.', `transaction-deleted:${transaction.kind}:${transaction.rowNumber}`, false)
+      return true
+    } catch (cause) {
+      if (cause instanceof AuthenticationRequiredError) {
+        clearGoogleToken()
+        setAuthenticated(false)
+        setError(cause.message)
+      } else {
+        setError(cause instanceof Error ? cause.message : 'Não foi possível excluir o lançamento.')
+      }
+      return false
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
   async function saveFueling(draft: FuelingDraft): Promise<boolean> {
     setActionBusy(true)
     setError('')
@@ -557,7 +614,7 @@ export default function App() {
             <button className={screen === 'overview' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('overview')}>
               <span className="nav-icon">◫</span> Visão geral
             </button>
-            <button className={screen === 'transactions' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('transactions')}>
+            <button className={['transactions', 'transaction-new', 'transaction-detail', 'transaction-edit'].includes(screen) ? 'nav-item active' : 'nav-item'} onClick={() => navigate('transactions')}>
               <span className="nav-icon">↕</span> Lançamentos
             </button>
             <button className={screen === 'fuelings' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('fuelings')}>
@@ -605,8 +662,40 @@ export default function App() {
                 <button onClick={() => void refresh()}>Tentar novamente</button>
               </div>
             )}
-            {screen === 'overview' && <Dashboard data={data} wishes={currentWishes} onOpenWishes={() => navigate('wishes')} />}
-            {screen === 'transactions' && <TransactionsPage data={data} busy={actionBusy} onSave={saveTransaction} />}
+            {screen === 'overview' && <Dashboard data={data} wishes={currentWishes} onOpenWishes={() => navigate('wishes')} onOpenTransactions={() => navigate('transactions')} />}
+            {screen === 'transactions' && (
+              <TransactionsPage
+                data={data}
+                onCreate={() => navigate('transaction-new')}
+                onSelect={(transaction) => { setSelectedTransaction(transaction); setScreen('transaction-detail') }}
+              />
+            )}
+            {screen === 'transaction-new' && (
+              <TransactionFormPage
+                key="new-transaction"
+                busy={actionBusy}
+                onBack={() => navigate('transactions')}
+                onSave={saveTransaction}
+              />
+            )}
+            {screen === 'transaction-detail' && selectedTransaction && (
+              <TransactionDetailPage
+                transaction={selectedTransaction}
+                busy={actionBusy}
+                onBack={() => navigate('transactions')}
+                onEdit={() => navigate('transaction-edit')}
+                onDelete={() => void removeTransaction(selectedTransaction)}
+              />
+            )}
+            {screen === 'transaction-edit' && selectedTransaction && (
+              <TransactionFormPage
+                key={`edit-${selectedTransaction.kind}-${selectedTransaction.rowNumber}`}
+                busy={actionBusy}
+                initial={selectedTransaction}
+                onBack={() => navigate('transaction-detail')}
+                onSave={(_kind, draft) => editTransaction(selectedTransaction, draft)}
+              />
+            )}
             {screen === 'fuelings' && <FuelingsPage data={data} busy={actionBusy} onSave={saveFueling} />}
             {screen === 'wishes' && (
               <WishesPage
@@ -677,11 +766,11 @@ export default function App() {
   )
 }
 
-function Dashboard({ data, wishes, onOpenWishes }: { data: SpreadsheetData; wishes: Wish[]; onOpenWishes: () => void }) {
+function Dashboard({ data, wishes, onOpenWishes, onOpenTransactions }: { data: SpreadsheetData; wishes: Wish[]; onOpenWishes: () => void; onOpenTransactions: () => void }) {
   const metric = (label: string) => getMetric(data.summary, label)
   const month = findSummaryValue(data.summary, summaryLabels.month)
-  const latestEntries = useMemo(() => getTransactions(data.entries).slice(0, 4), [data.entries])
-  const latestExpenses = useMemo(() => getTransactions(data.expenses).slice(0, 4), [data.expenses])
+  const latestEntries = useMemo(() => getTransactions(data.entries, 'income').slice(0, 4), [data.entries])
+  const latestExpenses = useMemo(() => getTransactions(data.expenses, 'expense').slice(0, 4), [data.expenses])
   const pendingWishes = wishes.filter((wish) => wish.status === 'Pendente')
   const cardTotal = getUnpaidCardTotal(data)
 
@@ -765,6 +854,7 @@ function Dashboard({ data, wishes, onOpenWishes }: { data: SpreadsheetData; wish
           <TransactionList title="Entradas" items={latestEntries} variant="income" />
           <TransactionList title="Saídas" items={latestExpenses} variant="expense" />
         </div>
+        <button className="panel-link" onClick={onOpenTransactions}>Abrir histórico completo <span aria-hidden="true">→</span></button>
       </section>
     </>
   )
@@ -772,27 +862,98 @@ function Dashboard({ data, wishes, onOpenWishes }: { data: SpreadsheetData; wish
 
 function TransactionsPage({
   data,
-  busy,
-  onSave,
+  onCreate,
+  onSelect,
 }: {
   data: SpreadsheetData
-  busy: boolean
-  onSave: (kind: TransactionKind, draft: TransactionDraft) => Promise<boolean>
+  onCreate: () => void
+  onSelect: (transaction: Transaction) => void
 }) {
   const [kind, setKind] = useState<TransactionKind>('income')
-  const [date, setDate] = useState(localDateKey())
-  const [description, setDescription] = useState('')
-  const [category, setCategory] = useState('Renda')
-  const [amount, setAmount] = useState('')
-  const [method, setMethod] = useState('Pix')
-  const [settled, setSettled] = useState(true)
-  const [observation, setObservation] = useState('')
+  const transactions = getTransactions(kind === 'income' ? data.entries : data.expenses, kind)
+
+  return (
+    <>
+      <section className="page-heading">
+        <div>
+          <p className="eyebrow">HISTÓRICO DA PLANILHA</p>
+          <h1>Lançamentos</h1>
+          <p className="heading-subtitle">Consulte e gerencie suas entradas e saídas.</p>
+        </div>
+        <button className="primary-button heading-action" onClick={onCreate}>+ Novo lançamento</button>
+      </section>
+
+      <div className="transaction-tabs" role="tablist" aria-label="Tipo de lançamento">
+        <button className={kind === 'income' ? 'transaction-tab selected' : 'transaction-tab'} role="tab" aria-selected={kind === 'income'} onClick={() => setKind('income')}>
+          <span aria-hidden="true">↙</span> Entradas
+        </button>
+        <button className={kind === 'expense' ? 'transaction-tab selected' : 'transaction-tab'} role="tab" aria-selected={kind === 'expense'} onClick={() => setKind('expense')}>
+          <span aria-hidden="true">↗</span> Saídas
+        </button>
+      </div>
+
+      <section className="panel transaction-list-panel">
+        <div className="panel-heading">
+          <div><p className="eyebrow">REGISTROS</p><h2>{kind === 'income' ? 'Entradas' : 'Saídas'}</h2></div>
+          <span className="readonly-badge">{transactions.length} lançamentos</span>
+        </div>
+        {transactions.length ? (
+          <div className="managed-transaction-list">
+            {transactions.map((transaction) => (
+              <button
+                className="managed-transaction-row"
+                key={`${transaction.kind}-${transaction.rowNumber}`}
+                onClick={() => onSelect(transaction)}
+              >
+                <span className={`transaction-icon ${kind === 'income' ? 'income' : 'expense'}`} aria-hidden="true">{kind === 'income' ? '↙' : '↗'}</span>
+                <span className="transaction-info">
+                  <strong>{transaction.description}</strong>
+                  <span>{formatDate(transaction.date)}{transaction.category ? ` · ${transaction.category}` : ''}</span>
+                </span>
+                <strong className={kind === 'income' ? 'amount-income' : 'amount-expense'}>
+                  {kind === 'income' ? '+' : '−'}{formatCurrency(transaction.amount)}
+                </strong>
+                <span className="transaction-open" aria-hidden="true">›</span>
+              </button>
+            ))}
+          </div>
+        ) : <div className="empty-state large-empty"><span aria-hidden="true">{kind === 'income' ? '↙' : '↗'}</span><p>Nenhum lançamento encontrado.</p></div>}
+      </section>
+    </>
+  )
+}
+
+function TransactionFormPage({
+  busy,
+  initial,
+  onBack,
+  onSave,
+}: {
+  busy: boolean
+  initial?: Transaction
+  onBack: () => void
+  onSave: (kind: TransactionKind, draft: TransactionDraft) => Promise<boolean>
+}) {
+  const [kind, setKind] = useState<TransactionKind>(initial?.kind ?? 'income')
+  const [date, setDate] = useState(initial ? toDateInput(initial.date) : localDateKey())
+  const [description, setDescription] = useState(initial?.description ?? '')
+  const [category, setCategory] = useState(initial?.category ?? 'Renda')
+  const [amount, setAmount] = useState(initial?.amount === null || initial?.amount === undefined ? '' : String(initial.amount).replace('.', ','))
+  const [method, setMethod] = useState(initial?.method || 'Pix')
+  const [settled, setSettled] = useState(initial?.settled ?? true)
+  const [observation, setObservation] = useState(initial?.observation ?? '')
   const parsedAmount = parseCurrency(amount)
   const isIncome = kind === 'income'
   const methods = isIncome
     ? ['Pix', 'Transferência', 'Dinheiro', 'Depósito', 'Outro']
     : paymentMethods
-  const transactions = getTransactions(isIncome ? data.entries : data.expenses).slice(0, 6)
+  const categories = initial?.category && !wishCategories.includes(initial.category)
+    ? [initial.category, ...wishCategories]
+    : wishCategories
+  const availableMethods = initial?.method && !methods.includes(initial.method)
+    ? [initial.method, ...methods]
+    : methods
+  const editing = Boolean(initial)
 
   function changeKind(next: TransactionKind) {
     setKind(next)
@@ -813,7 +974,7 @@ function TransactionsPage({
       settled,
       observation: observation.trim(),
     })
-    if (saved) {
+    if (saved && !editing) {
       setDescription('')
       setAmount('')
       setObservation('')
@@ -825,108 +986,124 @@ function TransactionsPage({
     <>
       <section className="page-heading">
         <div>
-          <p className="eyebrow">MOVIMENTAÇÕES DA PLANILHA</p>
-          <h1>Lançamentos</h1>
-          <p className="heading-subtitle">Registre entradas e saídas sem sair do seu fluxo.</p>
+          <p className="eyebrow">{editing ? 'ALTERAR REGISTRO' : 'NOVO REGISTRO'}</p>
+          <h1>{editing ? 'Editar lançamento' : 'Novo lançamento'}</h1>
+          <p className="heading-subtitle">{editing ? 'Atualize os dados deste lançamento.' : 'Registre uma entrada ou uma saída.'}</p>
         </div>
+        <button className="secondary-button" onClick={onBack}>Voltar</button>
       </section>
 
-      <div className="transaction-tabs" role="tablist" aria-label="Tipo de lançamento">
-        <button
-          id="tab-income"
-          className={isIncome ? 'transaction-tab selected' : 'transaction-tab'}
-          role="tab"
-          aria-selected={isIncome}
-          aria-controls="transaction-entry-panel"
-          onClick={() => changeKind('income')}
-        >
-          <span aria-hidden="true">↙</span> Entrada
-        </button>
-        <button
-          id="tab-expense"
-          className={!isIncome ? 'transaction-tab selected' : 'transaction-tab'}
-          role="tab"
-          aria-selected={!isIncome}
-          aria-controls="transaction-entry-panel"
-          onClick={() => changeKind('expense')}
-        >
-          <span aria-hidden="true">↗</span> Saída
-        </button>
-      </div>
+      {!editing && (
+        <div className="transaction-tabs" role="tablist" aria-label="Tipo de lançamento">
+          <button className={isIncome ? 'transaction-tab selected' : 'transaction-tab'} role="tab" aria-selected={isIncome} onClick={() => changeKind('income')}>
+            <span aria-hidden="true">↙</span> Entrada
+          </button>
+          <button className={!isIncome ? 'transaction-tab selected' : 'transaction-tab'} role="tab" aria-selected={!isIncome} onClick={() => changeKind('expense')}>
+            <span aria-hidden="true">↗</span> Saída
+          </button>
+        </div>
+      )}
 
-      <div className="transaction-entry-layout">
-        <section
-          id="transaction-entry-panel"
-          className="panel transaction-form-panel"
-          role="tabpanel"
-          aria-labelledby={isIncome ? 'tab-income' : 'tab-expense'}
-        >
-          <div className="panel-heading">
-            <div>
-              <p className="eyebrow">{isIncome ? 'DINHEIRO QUE ENTRA' : 'DINHEIRO QUE SAI'}</p>
-              <h2>{isIncome ? 'Nova entrada' : 'Nova saída'}</h2>
-            </div>
-            <span className={isIncome ? 'type-tag income-tag' : 'type-tag expense-tag'}>{isIncome ? 'Entrada' : 'Saída'}</span>
+      <section className="panel transaction-form-panel standalone-transaction-form">
+        <div className="panel-heading">
+          <div><p className="eyebrow">{isIncome ? 'DINHEIRO QUE ENTRA' : 'DINHEIRO QUE SAI'}</p><h2>{editing ? 'Dados do lançamento' : isIncome ? 'Nova entrada' : 'Nova saída'}</h2></div>
+          <span className={isIncome ? 'type-tag income-tag' : 'type-tag expense-tag'}>{isIncome ? 'Entrada' : 'Saída'}</span>
+        </div>
+        <form className="wish-form transaction-form" onSubmit={(event) => void submit(event)}>
+          <div className="form-grid">
+            <label>Data<input type="date" value={date} onChange={(event) => setDate(event.target.value)} required /></label>
+            <label>Valor (R$)<input value={amount} onChange={(event) => setAmount(event.target.value)} inputMode="decimal" required placeholder="0,00" /></label>
           </div>
-
-          <form className="wish-form transaction-form" onSubmit={(event) => void submit(event)}>
-            <div className="form-grid">
-              <label>Data<input type="date" value={date} onChange={(event) => setDate(event.target.value)} required /></label>
-              <label>Valor (R$)<input value={amount} onChange={(event) => setAmount(event.target.value)} inputMode="decimal" required placeholder="0,00" /></label>
-            </div>
-            <label>Descrição<input value={description} onChange={(event) => setDescription(event.target.value)} required maxLength={120} placeholder={isIncome ? 'Ex.: salário, venda, reembolso' : 'Ex.: mercado, transporte, conta'} /></label>
-            <div className="form-grid">
-              <label>Categoria<select value={category} onChange={(event) => setCategory(event.target.value)}>{wishCategories.map((item) => <option key={item}>{item}</option>)}</select></label>
-              <label>{isIncome ? 'Forma de recebimento' : 'Forma de pagamento'}<select value={method} onChange={(event) => {
-                setMethod(event.target.value)
-                if (!isIncome && event.target.value === 'Cartão de crédito') setSettled(false)
-              }}>{methods.map((item) => <option key={item}>{item}</option>)}</select></label>
-            </div>
-            <label className="settled-field">
-              {isIncome ? 'Recebido?' : 'Pago?'}
-              <select value={settled ? 'Sim' : 'Não'} onChange={(event) => setSettled(event.target.value === 'Sim')}>
-                <option value="Sim">Sim</option>
-                <option value="Não">Não</option>
-              </select>
-            </label>
-            <label>Observação<textarea value={observation} onChange={(event) => setObservation(event.target.value)} rows={2} maxLength={300} placeholder="Opcional" /></label>
-
-            <div className={isIncome && !settled ? 'transaction-impact neutral-impact' : !isIncome && method === 'Cartão de crédito' && !settled ? 'transaction-impact card-impact' : 'transaction-impact'}>
-              {isIncome
-                ? settled
-                  ? 'Como foi recebido, o valor será somado ao saldo real no Santander.'
-                  : 'Entrada pendente: o saldo real no Santander não muda até o recebimento.'
-                : method === 'Cartão de crédito' && !settled
-                  ? 'Cartão ainda não pago: o lançamento não reduz o saldo agora.'
-                  : settled
-                    ? 'Como foi pago, o valor será descontado do saldo real no Santander.'
-                    : 'Saída pendente: o saldo real no Santander não muda até o pagamento.'}
-            </div>
-            {!isIncome && (
-              <p className="invoice-guidance">
-                Pagamento de fatura não deve ser lançado como uma nova saída: marque os gastos do cartão já existentes como pagos e desconte somente o valor pago.
-              </p>
-            )}
-
-            <button className="primary-button form-submit" type="submit" disabled={busy || !description.trim() || parsedAmount === null || parsedAmount <= 0}>
-              {busy ? 'Salvando...' : `Salvar ${isIncome ? 'entrada' : 'saída'}`}
-            </button>
-          </form>
-        </section>
-
-        <section className="panel transaction-history-panel">
-          <div className="panel-heading">
-            <div><p className="eyebrow">NA PLANILHA</p><h2>{isIncome ? 'Entradas recentes' : 'Saídas recentes'}</h2></div>
-            <span className="readonly-badge">A:H · coluna H automática</span>
+          <label>Descrição<input value={description} onChange={(event) => setDescription(event.target.value)} required maxLength={120} placeholder={isIncome ? 'Ex.: salário, venda, reembolso' : 'Ex.: mercado, transporte, conta'} /></label>
+          <div className="form-grid">
+            <label>Categoria<select value={category} onChange={(event) => setCategory(event.target.value)}>{categories.map((item) => <option key={item}>{item}</option>)}</select></label>
+            <label>{isIncome ? 'Forma de recebimento' : 'Forma de pagamento'}<select value={method} onChange={(event) => {
+              setMethod(event.target.value)
+              if (!isIncome && event.target.value === 'Cartão de crédito') setSettled(false)
+            }}>{availableMethods.map((item) => <option key={item}>{item}</option>)}</select></label>
           </div>
-          <TransactionList title={isIncome ? 'Entradas' : 'Saídas'} items={transactions} variant={isIncome ? 'income' : 'expense'} />
-          <p className="history-note">
-            Os lançamentos são gravados na primeira linha vazia da coluna B. A coluna H, usada para o mês automático, não é alterada.
-          </p>
-        </section>
-      </div>
+          <label className="settled-field">
+            {isIncome ? 'Recebido?' : 'Pago?'}
+            <select value={settled ? 'Sim' : 'Não'} onChange={(event) => setSettled(event.target.value === 'Sim')}>
+              <option value="Sim">Sim</option><option value="Não">Não</option>
+            </select>
+          </label>
+          <label>Observação<textarea value={observation} onChange={(event) => setObservation(event.target.value)} rows={2} maxLength={300} placeholder="Opcional" /></label>
+          <div className={isIncome && !settled ? 'transaction-impact neutral-impact' : !isIncome && method === 'Cartão de crédito' && !settled ? 'transaction-impact card-impact' : 'transaction-impact'}>
+            {isIncome
+              ? settled ? 'Como foi recebido, o valor será somado ao saldo real no Santander.' : 'Entrada pendente: o saldo real no Santander não muda até o recebimento.'
+              : method === 'Cartão de crédito' && !settled
+                ? 'Cartão ainda não pago: o lançamento não reduz o saldo agora.'
+                : settled ? 'Como foi pago, o valor será descontado do saldo real no Santander.' : 'Saída pendente: o saldo real no Santander não muda até o pagamento.'}
+          </div>
+          {!isIncome && (
+            <p className="invoice-guidance">
+              Pagamento de fatura não deve ser lançado como uma nova saída: marque os gastos do cartão já existentes como pagos e desconte somente o valor pago.
+            </p>
+          )}
+          <button className="primary-button form-submit" type="submit" disabled={busy || !description.trim() || parsedAmount === null || parsedAmount <= 0}>
+            {busy ? 'Salvando...' : editing ? 'Salvar alterações' : `Salvar ${isIncome ? 'entrada' : 'saída'}`}
+          </button>
+        </form>
+      </section>
     </>
   )
+}
+
+function TransactionDetailPage({
+  transaction,
+  busy,
+  onBack,
+  onEdit,
+  onDelete,
+}: {
+  transaction: Transaction
+  busy: boolean
+  onBack: () => void
+  onEdit: () => void
+  onDelete: () => void
+}) {
+  const isIncome = transaction.kind === 'income'
+  function confirmDelete() {
+    if (window.confirm(`Excluir “${transaction.description}”? Esta ação não pode ser desfeita.`)) onDelete()
+  }
+
+  return (
+    <>
+      <section className="page-heading">
+        <div><p className="eyebrow">DETALHES DO REGISTRO</p><h1>{transaction.description}</h1><p className="heading-subtitle">{isIncome ? 'Entrada' : 'Saída'} · linha {transaction.rowNumber} da planilha</p></div>
+        <button className="secondary-button" onClick={onBack}>Voltar ao histórico</button>
+      </section>
+      <section className="panel transaction-detail-panel">
+        {transaction.observation.includes('Origem: aba Abastecimentos') && (
+          <p className="transaction-caution" role="note">Este lançamento está vinculado a um abastecimento. Alterá-lo ou excluí-lo aqui não modifica o registro na aba Abastecimentos.</p>
+        )}
+        <div className="transaction-detail-amount">
+          <span className={isIncome ? 'type-tag income-tag' : 'type-tag expense-tag'}>{isIncome ? 'Entrada' : 'Saída'}</span>
+          <strong className={isIncome ? 'amount-income' : 'amount-expense'}>{formatCurrency(transaction.amount)}</strong>
+        </div>
+        <dl className="transaction-detail-grid">
+          <div><dt>Data</dt><dd>{formatDate(transaction.date)}</dd></div>
+          <div><dt>Categoria</dt><dd>{transaction.category || '—'}</dd></div>
+          <div><dt>{isIncome ? 'Forma de recebimento' : 'Forma de pagamento'}</dt><dd>{transaction.method || '—'}</dd></div>
+          <div><dt>{isIncome ? 'Recebido' : 'Pago'}</dt><dd>{transaction.settled ? 'Sim' : 'Não'}</dd></div>
+          <div className="transaction-detail-observation"><dt>Observação</dt><dd>{transaction.observation || '—'}</dd></div>
+        </dl>
+        <div className="transaction-detail-actions">
+          <button className="secondary-button" onClick={onEdit} disabled={busy}>Editar lançamento</button>
+          <button className="delete-button" onClick={confirmDelete} disabled={busy}>{busy ? 'Excluindo...' : 'Excluir lançamento'}</button>
+        </div>
+      </section>
+    </>
+  )
+}
+
+function toDateInput(value: string): string {
+  const date = parseDate(value)
+  if (!date) return ''
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${date.getFullYear()}-${month}-${day}`
 }
 
 function FuelingsPage({
@@ -1322,10 +1499,21 @@ function TransactionList({ title, items, variant }: { title: string; items: Tran
   )
 }
 
-function getTransactions(rows: SheetRows): Transaction[] {
+function getTransactions(rows: SheetRows, kind: TransactionKind): Transaction[] {
   return rows.slice(1)
-    .filter((row) => Boolean(row[1]?.trim()))
-    .map((row) => ({ date: row[0] ?? '', description: row[1].trim(), category: row[2] ?? '', amount: parseCurrency(row[3]) }))
+    .map((row, index) => ({
+      kind,
+      rowNumber: index + 2,
+      date: row[0] ?? '',
+      description: row[1]?.trim() ?? '',
+      category: row[2] ?? '',
+      amount: parseCurrency(row[3]),
+      method: row[4] ?? '',
+      settled: row[5]?.trim().toLocaleLowerCase('pt-BR') === 'sim',
+      observation: row[6] ?? '',
+      rawValues: Array.from({ length: 7 }, (_, cellIndex) => row[cellIndex] ?? ''),
+    }))
+    .filter((transaction) => Boolean(transaction.description))
     .sort((left, right) => dateTimestamp(right.date) - dateTimestamp(left.date))
 }
 
@@ -1387,7 +1575,9 @@ function statusClass(status: WishStatus): string {
 }
 
 function screenTitle(screen: Screen): string {
-  if (screen === 'transactions') return 'Lançamentos'
+  if (screen === 'transactions' || screen === 'transaction-detail') return 'Lançamentos'
+  if (screen === 'transaction-new') return 'Novo lançamento'
+  if (screen === 'transaction-edit') return 'Editar lançamento'
   if (screen === 'fuelings') return 'Abastecimentos'
   if (screen === 'wishes') return 'Vontades'
   if (screen === 'settings') return 'Configurações'

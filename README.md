@@ -9,9 +9,9 @@ Aplicação web React + TypeScript para acompanhar e atualizar, diretamente no n
 - Notificações do navegador são opcionais. Sem permissão, os alertas aparecem dentro da página. Notificações web funcionam somente com a aba aberta; para avisos com tudo fechado, use o app mobile.
 - Preferências e marcadores de deduplicação são locais ao navegador. O token Google fica somente em memória; dados financeiros não são gravados no `localStorage`.
 
-## Registrar entradas e saídas
+## Consultar e registrar lançamentos
 
-Abra **Lançamentos** e escolha a aba **Entrada** ou **Saída**. Os formulários correspondem às colunas A:G da aba selecionada e localizam a primeira linha vazia pela coluna B. A coluna H (mês automático) nunca é escrita. Entradas só aumentam o saldo real quando marcadas como recebidas; saídas só o reduzem quando marcadas como pagas. Uma saída no cartão marcada como não paga não desconta o saldo.
+Em **Lançamentos**, consulte entradas e saídas no histórico. Selecione um registro para ver seus detalhes e, nessa tela, editar ou excluir. Use **Novo lançamento** para abrir separadamente o formulário de entrada ou saída. As alterações são gravadas nas colunas A:G da linha selecionada; a coluna H (mês automático) não é alterada. O saldo real é ajustado conforme a diferença entre os valores recebidos/pagos antes e depois da alteração. Entradas só aumentam o saldo real quando marcadas como recebidas; saídas só o reduzem quando marcadas como pagas. Uma saída no cartão marcada como não paga não desconta o saldo.
 
 ## Abastecimentos
 

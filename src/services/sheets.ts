@@ -3,7 +3,7 @@ import { parseCurrency, parseDate } from '../lib/parsing'
 import { normalize } from '../lib/summary'
 import { wishIdentity } from '../lib/wishChanges'
 import { findFirstEmptyRow } from '../lib/sheetRows'
-import { calculateBalanceDelta } from '../lib/accounting'
+import { calculateBalanceAdjustment, calculateBalanceDelta } from '../lib/accounting'
 import { buildFuelingWriteRanges, formatQuantity } from '../lib/fuelings'
 import { AuthenticationRequiredError, getAccessToken, refreshAccessToken } from './googleAuth'
 
@@ -229,6 +229,78 @@ export async function createTransaction(
   }
 }
 
+export async function updateTransaction(
+  kind: TransactionKind,
+  rowNumber: number,
+  expectedValues: string[],
+  draft: TransactionDraft,
+): Promise<void> {
+  const sheetName = kind === 'income' ? 'Entradas' : 'Saídas'
+  const expectedHeaders = kind === 'income'
+    ? ['Data', 'Descrição', 'Categoria', 'Valor (R$)', 'Forma de recebimento', 'Recebido?', 'Observação', 'Mês (auto)']
+    : ['Data', 'Descrição', 'Categoria', 'Valor (R$)', 'Forma de pagamento', 'Pago?', 'Observação', 'Mês (auto)']
+  validateTransactionDraft(draft)
+  const [headers, rows, summary] = await readRanges([
+    `${sheetName}!A1:H1`,
+    `${sheetName}!A${rowNumber}:G${rowNumber}`,
+    'Resumo!A:D',
+  ])
+  assertTransactionHeaders(headers[0] ?? [], expectedHeaders, sheetName)
+  const currentValues = rows[0] ?? []
+  assertTransactionUnchanged(currentValues, expectedValues)
+
+  const oldAmount = parseCurrency(currentValues[3])
+  if (oldAmount === null || oldAmount <= 0) {
+    throw new Error('O valor atual do lançamento não é válido. Corrija-o na planilha antes de editar.')
+  }
+  const balanceDelta = calculateBalanceAdjustment(
+    kind,
+    oldAmount,
+    isSettled(currentValues[5]),
+    draft.amount,
+    draft.settled,
+  )
+  const updates: Array<{ range: string; values: (string | number)[][] }> = [{
+    range: `${sheetName}!A${rowNumber}:G${rowNumber}`,
+    values: [transactionValues(draft)],
+  }]
+  const balanceUpdate = buildBalanceUpdate(summary, balanceDelta)
+  if (balanceUpdate) updates.push(balanceUpdate)
+  await batchUpdateValues(updates)
+}
+
+export async function deleteTransaction(
+  kind: TransactionKind,
+  rowNumber: number,
+  expectedValues: string[],
+): Promise<void> {
+  const sheetName = kind === 'income' ? 'Entradas' : 'Saídas'
+  const expectedHeaders = kind === 'income'
+    ? ['Data', 'Descrição', 'Categoria', 'Valor (R$)', 'Forma de recebimento', 'Recebido?', 'Observação', 'Mês (auto)']
+    : ['Data', 'Descrição', 'Categoria', 'Valor (R$)', 'Forma de pagamento', 'Pago?', 'Observação', 'Mês (auto)']
+  const [headers, rows, summary] = await readRanges([
+    `${sheetName}!A1:H1`,
+    `${sheetName}!A${rowNumber}:G${rowNumber}`,
+    'Resumo!A:D',
+  ])
+  assertTransactionHeaders(headers[0] ?? [], expectedHeaders, sheetName)
+  const currentValues = rows[0] ?? []
+  assertTransactionUnchanged(currentValues, expectedValues)
+
+  const amount = parseCurrency(currentValues[3])
+  if (amount === null || amount <= 0) {
+    throw new Error('O valor atual do lançamento não é válido. Corrija-o na planilha antes de excluir.')
+  }
+  const balanceDelta = -calculateBalanceDelta(kind, amount, isSettled(currentValues[5]))
+  const updates: Array<{ range: string; values: (string | number)[][] }> = [{
+    range: `${sheetName}!A${rowNumber}:G${rowNumber}`,
+    values: [['', '', '', '', '', '', '']],
+  }]
+  const balanceUpdate = buildBalanceUpdate(summary, balanceDelta)
+  if (balanceUpdate) updates.push(balanceUpdate)
+  await batchUpdateValues(updates)
+}
+
 export async function createWish(draft: WishDraft): Promise<number> {
   const column = await readRange('Vontades!B2:B101')
   const rowNumber = findFirstEmptyRow(column, 2, 101)
@@ -410,6 +482,54 @@ function assertTransactionHeaders(actual: string[], expected: string[], sheetNam
   if (!matches) {
     throw new Error(`A estrutura da aba ${sheetName} não corresponde aos campos esperados. Nenhum lançamento foi gravado.`)
   }
+}
+
+function validateTransactionDraft(draft: TransactionDraft): void {
+  if (!parseDate(draft.date)) throw new Error('Informe uma data válida para o lançamento.')
+  if (!draft.description.trim() || !Number.isFinite(draft.amount) || draft.amount <= 0) {
+    throw new Error('Informe uma descrição e um valor maior que zero.')
+  }
+}
+
+function transactionValues(draft: TransactionDraft): (string | number)[] {
+  return [
+    draft.date,
+    draft.description.trim(),
+    draft.category,
+    draft.amount,
+    draft.method,
+    draft.settled ? 'Sim' : 'Não',
+    draft.observation,
+  ]
+}
+
+function assertTransactionUnchanged(actual: string[], expected: string[]): void {
+  const matches = Array.from({ length: 7 }, (_, index) =>
+    (actual[index] ?? '').trim() === (expected[index] ?? '').trim(),
+  ).every(Boolean)
+  if (!matches) {
+    throw new Error('Este lançamento mudou na planilha. Atualize a lista antes de tentar novamente.')
+  }
+}
+
+function isSettled(value: string | undefined): boolean {
+  return normalize(value ?? '') === normalize('Sim')
+}
+
+function buildBalanceUpdate(
+  summary: SheetRows,
+  delta: number,
+): { range: string; values: (string | number)[][] } | null {
+  if (delta === 0) return null
+  const balanceIndex = summary.findIndex((row) => normalize(row[1] ?? '') === normalize('Saldo real no Santander'))
+  if (balanceIndex < 0) {
+    throw new Error('Não encontrei “Saldo real no Santander” na aba Resumo; o lançamento não foi alterado.')
+  }
+  const balance = parseCurrency(summary[balanceIndex][2])
+  if (balance === null) {
+    throw new Error('O saldo real no Santander não é válido; o lançamento não foi alterado.')
+  }
+  return { range: `Resumo!C${balanceIndex + 1}`, values: [[balance + delta]] }
 }
 
 function assertFuelingHeaders(actual: string[]): void {
